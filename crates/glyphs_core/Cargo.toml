@@ -1,0 +1,6 @@
+[package]
+name = "glyphs_core"
+description = "Nonogram rules for Glyphs of Time. Must not depend on Bevy."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true

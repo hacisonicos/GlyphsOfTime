@@ -1,0 +1,9 @@
+[package]
+name = "glyphs_check"
+description = "Command-line tool that checks every puzzle before it ships."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+glyphs_core.workspace = true

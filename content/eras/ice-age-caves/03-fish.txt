@@ -1,0 +1,14 @@
+name: Fish
+note: People fished in rivers and along coasts.
+step: fill row 3 cells 2-7 | A 7 in a row of 8 starts in the first or the second cell. Either way it covers these six, so fill them.
+step: fill row 1 cells 8 | Now make a mistake on purpose. This row has a 0, so nothing belongs in it. Fill the marked cell anyway.
+step: clear row 1 cells 8 | The clue turned red because its row can no longer work. Press Z to undo. Some mistakes only show up later, so look back if you get stuck.
+step: finish | Solve the rest of the page. Start with the lines that have the biggest numbers.
+
+........
+..####.#
+.#######
+##.#####
+.#######
+..####.#
+........

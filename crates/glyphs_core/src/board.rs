@@ -1,0 +1,899 @@
+//! A puzzle being played: the player's marks, strokes, undo history and place in the lesson.
+
+use crate::{
+    Cell, Colour, Goal, Puzzle, Step, Want, finished_blocks, line_possible, line_satisfied,
+    obvious_line,
+};
+
+/// What the player is drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Fill(Colour),
+    Cross,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Slot {
+    cell: Cell,
+    /// The game drew this cross itself, so it may also take it away.
+    automatic: bool,
+    /// The player erased a cross here from a finished line, so the game must not draw it again.
+    erased: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    index: usize,
+    from: Slot,
+    to: Slot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Axis {
+    Row,
+    Column,
+}
+
+/// One press of the pencil, from touching the page to lifting off.
+#[derive(Clone, Debug)]
+struct Stroke {
+    start: (usize, usize),
+    axis: Option<Axis>,
+    from: Cell,
+    to: Cell,
+    changes: Vec<Change>,
+    /// The cell the drag has reached.
+    end: (usize, usize),
+}
+
+/// The page as it was when the tracing paper was laid on it.
+#[derive(Clone, Debug)]
+struct Tracing {
+    slots: Vec<Slot>,
+    undo_steps: usize,
+}
+
+/// A board in a form that can be written to a file. Each row of marks is a line of text:
+/// `.` empty, `x` crossed, `+` crossed by the game, `-` a cross the player
+/// erased from a finished line, and `1` to `4` for the colours.
+/// The undo history is not included.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedBoard {
+    pub step: usize,
+    pub marks: Vec<String>,
+    /// The page under the tracing paper, or empty if there is no tracing paper.
+    pub under_tracing: Vec<String>,
+}
+
+/// What the player is doing outside the grid, for lessons that ask about it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Seen {
+    pub pencil: Colour,
+    pub zoomed: bool,
+    pub looked_around: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Board {
+    puzzle: Puzzle,
+    slots: Vec<Slot>,
+    stroke: Option<Stroke>,
+    undo: Vec<Vec<Change>>,
+    redo: Vec<Vec<Change>>,
+    step: usize,
+    tracing: Option<Tracing>,
+    /// Cross out the empty cells of a line as soon as its clue is met.
+    pub auto_cross: bool,
+}
+
+impl Board {
+    pub fn new(puzzle: Puzzle) -> Self {
+        let slots = vec![Slot::default(); puzzle.width() * puzzle.height()];
+        Self {
+            puzzle,
+            slots,
+            stroke: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            step: 0,
+            tracing: None,
+            auto_cross: false,
+        }
+    }
+
+    pub fn save(&self) -> SavedBoard {
+        let rows = |slots: &[Slot]| {
+            let letter = |slot: &Slot| match slot.cell {
+                Cell::Empty if slot.erased => '-',
+                Cell::Empty => '.',
+                Cell::Crossed if slot.automatic => '+',
+                Cell::Crossed => 'x',
+                Cell::Filled(colour) => char::from(b'1' + colour),
+            };
+            slots
+                .chunks(self.puzzle.width())
+                .map(|row| row.iter().map(letter).collect())
+                .collect()
+        };
+        SavedBoard {
+            step: self.step,
+            marks: rows(&self.slots),
+            under_tracing: self.tracing.as_ref().map_or(Vec::new(), |t| rows(&t.slots)),
+        }
+    }
+
+    /// Continues a saved board. Returns nothing if the marks do not fit the puzzle, which can
+    /// happen when a puzzle was changed after the game was saved.
+    pub fn restore(puzzle: Puzzle, saved: &SavedBoard) -> Option<Self> {
+        let mut board = Self::new(puzzle);
+        board.slots = board.read_marks(&saved.marks)?;
+        if !saved.under_tracing.is_empty() {
+            board.tracing = Some(Tracing {
+                slots: board.read_marks(&saved.under_tracing)?,
+                undo_steps: 0,
+            });
+        }
+        board.step = saved.step.min(board.puzzle.steps.len());
+        Some(board)
+    }
+
+    fn read_marks(&self, rows: &[String]) -> Option<Vec<Slot>> {
+        let (width, height) = (self.puzzle.width(), self.puzzle.height());
+        if rows.len() != height || rows.iter().any(|row| row.chars().count() != width) {
+            return None;
+        }
+        let slot = |letter| {
+            let cell = match letter {
+                '.' | '-' => Cell::Empty,
+                'x' | '+' => Cell::Crossed,
+                '1'..='9' => {
+                    let colour = letter as u8 - b'1';
+                    if usize::from(colour) >= self.puzzle.colours.len() {
+                        return None;
+                    }
+                    Cell::Filled(colour)
+                }
+                _ => return None,
+            };
+            Some(Slot {
+                cell,
+                automatic: letter == '+',
+                erased: letter == '-',
+            })
+        };
+        rows.iter().flat_map(|row| row.chars()).map(slot).collect()
+    }
+
+    pub fn puzzle(&self) -> &Puzzle {
+        &self.puzzle
+    }
+
+    fn index(&self, x: usize, y: usize) -> usize {
+        y * self.puzzle.width() + x
+    }
+
+    pub fn cell(&self, x: usize, y: usize) -> Cell {
+        self.slots[self.index(x, y)].cell
+    }
+
+    fn row(&self, y: usize) -> Vec<Cell> {
+        (0..self.puzzle.width()).map(|x| self.cell(x, y)).collect()
+    }
+
+    fn column(&self, x: usize) -> Vec<Cell> {
+        (0..self.puzzle.height()).map(|y| self.cell(x, y)).collect()
+    }
+
+    pub fn row_possible(&self, y: usize) -> bool {
+        line_possible(&self.row(y), &self.puzzle.row_clues[y])
+    }
+
+    pub fn column_possible(&self, x: usize) -> bool {
+        line_possible(&self.column(x), &self.puzzle.column_clues[x])
+    }
+
+    /// Which numbers of the row's clue can be crossed out.
+    pub fn row_finished(&self, y: usize) -> Vec<bool> {
+        finished_blocks(&self.row(y), &self.puzzle.row_clues[y])
+    }
+
+    /// Which numbers of the column's clue can be crossed out.
+    pub fn column_finished(&self, x: usize) -> Vec<bool> {
+        finished_blocks(&self.column(x), &self.puzzle.column_clues[x])
+    }
+
+    fn row_met(&self, y: usize) -> bool {
+        line_satisfied(&self.row(y), &self.puzzle.row_clues[y])
+    }
+
+    fn column_met(&self, x: usize) -> bool {
+        line_satisfied(&self.column(x), &self.puzzle.column_clues[x])
+    }
+
+    /// Whether every clue is satisfied. The marks are never compared with a stored picture.
+    pub fn is_complete(&self) -> bool {
+        (0..self.puzzle.height()).all(|y| self.row_met(y))
+            && (0..self.puzzle.width()).all(|x| self.column_met(x))
+    }
+
+    pub fn is_drawing(&self) -> bool {
+        self.stroke.is_some()
+    }
+
+    /// Puts the pencil down on a cell. Marking a cell that already has the same mark erases it.
+    pub fn begin_stroke(&mut self, x: usize, y: usize, mark: Mark) {
+        self.end_stroke();
+        let from = self.cell(x, y);
+        let to = match mark {
+            Mark::Fill(colour) if from == Cell::Filled(colour) => Cell::Empty,
+            Mark::Fill(colour) => Cell::Filled(colour),
+            Mark::Cross if from == Cell::Crossed => Cell::Empty,
+            Mark::Cross => Cell::Crossed,
+        };
+        self.stroke = Some(Stroke {
+            start: (x, y),
+            axis: None,
+            from,
+            to,
+            end: (x, y),
+            changes: Vec::new(),
+        });
+        self.draw(x, y);
+    }
+
+    /// Drags to a cell. A stroke stays in the row or column it first moves along, and only
+    /// changes cells that looked like the first one. Returns whether anything changed.
+    pub fn extend_stroke(&mut self, x: usize, y: usize) -> bool {
+        let Some(stroke) = &mut self.stroke else {
+            return false;
+        };
+        let (start_x, start_y) = stroke.start;
+        if stroke.axis.is_none() && (x, y) != stroke.start {
+            let wider = x.abs_diff(start_x) >= y.abs_diff(start_y);
+            stroke.axis = Some(if wider { Axis::Row } else { Axis::Column });
+        }
+        // Draw the whole way from the start, so a fast drag leaves no gaps.
+        let axis = stroke.axis;
+        let before = (stroke.changes.len(), stroke.end);
+        stroke.end = match axis {
+            None => stroke.start,
+            Some(Axis::Row) => (x, start_y),
+            Some(Axis::Column) => (start_x, y),
+        };
+        match axis {
+            None => {}
+            Some(Axis::Row) => {
+                (start_x.min(x)..=start_x.max(x)).for_each(|x| self.draw(x, start_y));
+            }
+            Some(Axis::Column) => {
+                (start_y.min(y)..=start_y.max(y)).for_each(|y| self.draw(start_x, y));
+            }
+        }
+        self.stroke
+            .as_ref()
+            .is_some_and(|stroke| (stroke.changes.len(), stroke.end) != before)
+    }
+
+    /// The cell a drag has reached and a count to show beside it: the length of the block being
+    /// filled, with any cells it joins, or the number of cells crossed out or erased.
+    pub fn drag_count(&self) -> Option<((usize, usize), usize)> {
+        let stroke = self.stroke.as_ref()?;
+        let (x, y) = stroke.start;
+        let (line, at) = match stroke.axis? {
+            Axis::Row => (self.row(y), x),
+            Axis::Column => (self.column(x), y),
+        };
+        let count = if matches!(stroke.to, Cell::Filled(_)) {
+            let same = |cell: &&Cell| **cell == stroke.to;
+            let before = line[..at].iter().rev().take_while(same).count();
+            before + line[at..].iter().take_while(same).count()
+        } else {
+            stroke.changes.len()
+        };
+        Some((stroke.end, count))
+    }
+
+    /// The closest cell that the current stroke can reach.
+    pub fn along_stroke(&self, (x, y): (usize, usize)) -> (usize, usize) {
+        match &self.stroke {
+            Some(Stroke {
+                axis: Some(Axis::Row),
+                start,
+                ..
+            }) => (x, start.1),
+            Some(Stroke {
+                axis: Some(Axis::Column),
+                start,
+                ..
+            }) => (start.0, y),
+            _ => (x, y),
+        }
+    }
+
+    /// Lifts the pencil. The whole stroke becomes one undo step.
+    pub fn end_stroke(&mut self) {
+        if let Some(stroke) = self.stroke.take() {
+            self.record(stroke.changes);
+        }
+    }
+
+    fn draw(&mut self, x: usize, y: usize) {
+        let index = self.index(x, y);
+        let slot = &mut self.slots[index];
+        if let Some(stroke) = &mut self.stroke
+            && slot.cell == stroke.from
+        {
+            let to = Slot {
+                cell: stroke.to,
+                automatic: false,
+                erased: (stroke.from, stroke.to) == (Cell::Crossed, Cell::Empty),
+            };
+            stroke.changes.push(Change {
+                index,
+                from: *slot,
+                to,
+            });
+            *slot = to;
+        }
+    }
+
+    /// Saves the player's changes, with any automatic crosses, as one undo step.
+    fn record(&mut self, mut changes: Vec<Change>) {
+        let width = self.puzzle.width();
+        let rows: Vec<bool> = (0..self.puzzle.height()).map(|y| self.row_met(y)).collect();
+        let columns: Vec<bool> = (0..width).map(|x| self.column_met(x)).collect();
+        let (mut row_touched, mut column_touched) =
+            (vec![false; rows.len()], vec![false; columns.len()]);
+        for change in &changes {
+            row_touched[change.index / width] = true;
+            column_touched[change.index % width] = true;
+        }
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            let (x, y) = (index % width, index / width);
+            let to = if (slot.automatic || slot.erased) && !rows[y] && !columns[x] {
+                // The line is not finished, so nothing about its automatic crosses applies.
+                Slot::default()
+            } else if self.auto_cross
+                && slot.cell == Cell::Empty
+                && !slot.erased
+                && (rows[y] && row_touched[y] || columns[x] && column_touched[x])
+            {
+                Slot {
+                    cell: Cell::Crossed,
+                    automatic: true,
+                    erased: false,
+                }
+            } else {
+                continue;
+            };
+            changes.push(Change {
+                index,
+                from: *slot,
+                to,
+            });
+            *slot = to;
+        }
+        self.undo.push(changes);
+        self.redo.clear();
+        self.keep_if_complete();
+    }
+
+    /// A solved page needs no more testing, so the tracing paper comes off.
+    fn keep_if_complete(&mut self) {
+        if self.is_tracing() && self.is_complete() {
+            self.tracing = None;
+        }
+    }
+
+    pub fn is_tracing(&self) -> bool {
+        self.tracing.is_some()
+    }
+
+    /// Whether this cell was changed on the tracing paper.
+    pub fn is_traced(&self, x: usize, y: usize) -> bool {
+        let index = self.index(x, y);
+        self.tracing
+            .as_ref()
+            .is_some_and(|tracing| tracing.slots[index].cell != self.slots[index].cell)
+    }
+
+    /// Lays tracing paper on the page. Marks work as usual until it is kept or discarded.
+    pub fn start_tracing(&mut self) {
+        self.end_stroke();
+        if self.tracing.is_none() {
+            self.redo.clear();
+            self.tracing = Some(Tracing {
+                slots: self.slots.clone(),
+                undo_steps: self.undo.len(),
+            });
+        }
+    }
+
+    /// Copies the traced marks onto the page. They can still be undone one by one.
+    pub fn keep_tracing(&mut self) {
+        self.end_stroke();
+        self.tracing = None;
+    }
+
+    /// Takes the tracing paper away with everything on it. Redo brings the marks back, in case
+    /// it was a slip.
+    pub fn discard_tracing(&mut self) {
+        self.end_stroke();
+        let Some(tracing) = self.tracing.take() else {
+            return;
+        };
+        let changes: Vec<Change> = tracing
+            .slots
+            .iter()
+            .zip(&self.slots)
+            .enumerate()
+            .filter(|(_, (from, to))| from != to)
+            .map(|(index, (&from, &to))| Change { index, from, to })
+            .collect();
+        self.slots = tracing.slots;
+        self.undo.truncate(tracing.undo_steps);
+        self.redo.clear();
+        if !changes.is_empty() {
+            self.redo.push(changes);
+        }
+    }
+
+    /// The marks that follow from the clue alone, for lines with only one arrangement.
+    fn obvious_marks(&self) -> Vec<(usize, Cell)> {
+        let (width, height) = (self.puzzle.width(), self.puzzle.height());
+        let rows = self
+            .puzzle
+            .row_clues
+            .iter()
+            .enumerate()
+            .filter_map(|(y, clue)| {
+                let line = obvious_line(width, clue)?;
+                Some(
+                    line.into_iter()
+                        .enumerate()
+                        .map(|(x, c)| (self.index(x, y), c))
+                        .collect::<Vec<_>>(),
+                )
+            });
+        let columns = self
+            .puzzle
+            .column_clues
+            .iter()
+            .enumerate()
+            .filter_map(|(x, clue)| {
+                let line = obvious_line(height, clue)?;
+                Some(
+                    line.into_iter()
+                        .enumerate()
+                        .map(|(y, c)| (self.index(x, y), c))
+                        .collect::<Vec<_>>(),
+                )
+            });
+        let mut marks: Vec<(usize, Cell)> = rows.chain(columns).flatten().collect();
+        marks.retain(|&(index, _)| self.slots[index].cell == Cell::Empty);
+        marks
+    }
+
+    pub fn has_obvious_lines(&self) -> bool {
+        !self.obvious_marks().is_empty()
+    }
+
+    /// Fills every line that has only one arrangement, as one undo step. Marks the player has
+    /// already made are kept.
+    pub fn fill_obvious_lines(&mut self) {
+        self.end_stroke();
+        let mut changes = Vec::new();
+        for (index, cell) in self.obvious_marks() {
+            let to = Slot {
+                cell,
+                ..Slot::default()
+            };
+            changes.push(Change {
+                index,
+                from: self.slots[index],
+                to,
+            });
+            self.slots[index] = to;
+        }
+        if !changes.is_empty() {
+            self.record(changes);
+        }
+    }
+
+    /// Returns whether there was anything to undo. On tracing paper, only traced marks are undone.
+    pub fn undo(&mut self) -> bool {
+        self.end_stroke();
+        let kept = self
+            .tracing
+            .as_ref()
+            .map_or(0, |tracing| tracing.undo_steps);
+        if self.undo.len() <= kept {
+            return false;
+        }
+        let Some(changes) = self.undo.pop() else {
+            return false;
+        };
+        // Backwards, because one step can change a cell twice.
+        for change in changes.iter().rev() {
+            self.slots[change.index] = change.from;
+        }
+        self.redo.push(changes);
+        true
+    }
+
+    /// Returns whether there was anything to redo.
+    pub fn redo(&mut self) -> bool {
+        self.end_stroke();
+        let Some(changes) = self.redo.pop() else {
+            return false;
+        };
+        for change in &changes {
+            self.slots[change.index] = change.to;
+        }
+        self.undo.push(changes);
+        self.keep_if_complete();
+        true
+    }
+
+    /// The step the lesson is waiting for, if this page has one.
+    pub fn step(&self) -> Option<&Step> {
+        self.puzzle.steps.get(self.step)
+    }
+
+    /// Moves the lesson past every step that is done. Returns whether it moved.
+    pub fn advance_lesson(&mut self, seen: Seen) -> bool {
+        let before = self.step;
+        while self
+            .step()
+            .is_some_and(|step| self.reached(&step.goal, seen))
+        {
+            self.step += 1;
+        }
+        self.step != before
+    }
+
+    fn reached(&self, goal: &Goal, seen: Seen) -> bool {
+        if self.is_drawing() {
+            return false;
+        }
+        match goal {
+            Goal::Mark { cells, want, .. } => {
+                let mut found = cells.iter().map(|&(x, y)| self.cell(x, y));
+                match want {
+                    Want::Filled(colours) => {
+                        found.eq(colours.iter().map(|&colour| Cell::Filled(colour)))
+                    }
+                    Want::Crossed => found.all(|cell| cell == Cell::Crossed),
+                    Want::NotFilled => found.all(|cell| !matches!(cell, Cell::Filled(_))),
+                }
+            }
+            Goal::Pencil(colour) => seen.pencil == *colour,
+            Goal::Zoom => seen.zoomed,
+            Goal::LookAround => seen.looked_around,
+            Goal::Trace => self.is_tracing(),
+            Goal::Finish => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn board() -> Board {
+        Board::new(Puzzle::parse("name: T\n\n###\n.#.\n.#.\n").unwrap())
+    }
+
+    fn tap(board: &mut Board, x: usize, y: usize, mark: Mark) {
+        board.begin_stroke(x, y, mark);
+        board.end_stroke();
+    }
+
+    #[test]
+    fn tapping_twice_erases() {
+        let mut board = board();
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        assert_eq!(board.cell(0, 0), Cell::Filled(0));
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        assert_eq!(board.cell(0, 0), Cell::Empty);
+        tap(&mut board, 0, 0, Mark::Cross);
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        assert_eq!(board.cell(0, 0), Cell::Filled(0));
+    }
+
+    #[test]
+    fn another_colour_replaces_the_first() {
+        let mut board = board();
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        tap(&mut board, 0, 0, Mark::Fill(1));
+        assert_eq!(board.cell(0, 0), Cell::Filled(1));
+        board.undo();
+        assert_eq!(board.cell(0, 0), Cell::Filled(0));
+    }
+
+    #[test]
+    fn a_fast_drag_leaves_no_gaps_and_stays_in_its_line() {
+        let mut board = board();
+        board.begin_stroke(0, 0, Mark::Fill(0));
+        assert!(board.extend_stroke(2, 1));
+        assert!(!board.extend_stroke(2, 2));
+        board.end_stroke();
+        assert_eq!(board.row(0), [Cell::Filled(0); 3]);
+        assert_eq!(board.row(1), [Cell::Empty; 3]);
+    }
+
+    #[test]
+    fn a_drag_counts_the_whole_block() {
+        let mut board = Board::new(Puzzle::parse("name: T\n\n######\n").unwrap());
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        tap(&mut board, 1, 0, Mark::Fill(0));
+        tap(&mut board, 5, 0, Mark::Cross);
+        board.begin_stroke(2, 0, Mark::Fill(0));
+        assert_eq!(board.drag_count(), None, "a tap needs no count");
+        board.extend_stroke(3, 0);
+        assert_eq!(board.drag_count(), Some(((3, 0), 4)));
+        board.extend_stroke(5, 0);
+        assert_eq!(board.drag_count(), Some(((5, 0), 5)));
+        board.end_stroke();
+        assert_eq!(board.drag_count(), None);
+
+        // Erasing counts only the cells that were erased.
+        board.begin_stroke(4, 0, Mark::Fill(0));
+        board.extend_stroke(2, 0);
+        assert_eq!(board.drag_count(), Some(((2, 0), 3)));
+    }
+
+    #[test]
+    fn discarded_tracing_leaves_the_page_as_it_was() {
+        let mut board = board();
+        board.auto_cross = true;
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        let before = board.slots.clone();
+        board.start_tracing();
+        assert!(!board.undo(), "marks under the paper are safe");
+        tap(&mut board, 1, 1, Mark::Fill(0));
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        assert!(board.is_traced(1, 1) && board.is_traced(0, 0) && !board.is_traced(2, 2));
+        board.discard_tracing();
+        assert!(!board.is_tracing());
+        assert_eq!(board.slots, before);
+
+        // A discard by mistake can be taken back, and older marks can still be undone.
+        assert!(board.redo());
+        assert_eq!(board.cell(1, 1), Cell::Filled(0));
+        assert!(board.undo() && board.undo());
+        assert_eq!(board.row(0), [Cell::Empty; 3]);
+    }
+
+    #[test]
+    fn a_saved_board_continues_where_it_was() {
+        let mut board = board();
+        board.auto_cross = true;
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        tap(&mut board, 2, 2, Mark::Cross);
+        board.start_tracing();
+        tap(&mut board, 1, 1, Mark::Fill(0));
+        let saved = board.save();
+        assert_eq!(saved.marks, ["1..", "+1+", "+.x"]);
+
+        let mut restored = Board::restore(board.puzzle().clone(), &saved).unwrap();
+        assert_eq!(restored.save(), saved);
+        assert_eq!(restored.slots, board.slots);
+        assert!(restored.is_traced(1, 1) && !restored.undo());
+        restored.discard_tracing();
+        board.discard_tracing();
+        assert_eq!(restored.slots, board.slots);
+    }
+
+    #[test]
+    fn marks_that_do_not_fit_are_refused() {
+        let puzzle = board().puzzle().clone();
+        for marks in [
+            vec!["..."; 2],
+            vec!["...."; 3],
+            vec!["2.."; 3],
+            vec!["?.."; 3],
+        ] {
+            let marks = marks.into_iter().map(String::from).collect();
+            let saved = SavedBoard {
+                marks,
+                ..Default::default()
+            };
+            assert!(
+                Board::restore(puzzle.clone(), &saved).is_none(),
+                "{saved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kept_tracing_becomes_ordinary_marks() {
+        let mut board = board();
+        board.start_tracing();
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        tap(&mut board, 1, 0, Mark::Fill(0));
+        board.keep_tracing();
+        assert!(!board.is_traced(0, 0));
+        assert!(board.undo());
+        assert_eq!(board.row(0), [Cell::Filled(0), Cell::Empty, Cell::Empty]);
+    }
+
+    #[test]
+    fn solving_on_tracing_paper_keeps_it() {
+        let mut board = board();
+        board.start_tracing();
+        board.fill_obvious_lines();
+        assert!(board.is_complete() && !board.is_tracing());
+    }
+
+    #[test]
+    fn dragging_does_not_overwrite_other_marks() {
+        let mut board = board();
+        tap(&mut board, 1, 0, Mark::Cross);
+        board.begin_stroke(0, 0, Mark::Fill(0));
+        board.extend_stroke(2, 0);
+        assert_eq!(
+            board.row(0),
+            [Cell::Filled(0), Cell::Crossed, Cell::Filled(0)]
+        );
+    }
+
+    #[test]
+    fn a_drag_is_one_undo_step() {
+        let mut board = board();
+        board.begin_stroke(0, 0, Mark::Fill(0));
+        board.extend_stroke(2, 0);
+        board.end_stroke();
+        assert!(board.undo());
+        assert_eq!(board.row(0), [Cell::Empty; 3]);
+        assert!(!board.undo());
+        assert!(board.redo());
+        assert_eq!(board.row(0), [Cell::Filled(0); 3]);
+        assert!(!board.redo());
+    }
+
+    #[test]
+    fn a_new_stroke_clears_redo() {
+        let mut board = board();
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        board.undo();
+        tap(&mut board, 1, 1, Mark::Fill(0));
+        assert!(!board.redo());
+    }
+
+    #[test]
+    fn impossible_moves_are_flagged_but_allowed() {
+        let mut board = board();
+        tap(&mut board, 0, 1, Mark::Fill(0));
+        // Wrong, but each line on its own still works.
+        assert!(board.row_possible(1) && board.column_possible(0));
+        tap(&mut board, 2, 1, Mark::Fill(0));
+        assert_eq!(board.cell(2, 1), Cell::Filled(0));
+        assert!(!board.row_possible(1));
+        assert!(board.column_possible(2));
+    }
+
+    #[test]
+    fn completes_when_every_clue_is_met() {
+        let mut board = board();
+        for (x, y) in [(0, 0), (1, 0), (2, 0), (1, 1)] {
+            tap(&mut board, x, y, Mark::Fill(0));
+        }
+        assert!(!board.is_complete());
+        tap(&mut board, 0, 2, Mark::Cross);
+        tap(&mut board, 1, 2, Mark::Fill(0));
+        assert!(board.is_complete());
+        board.undo();
+        assert!(!board.is_complete());
+    }
+
+    #[test]
+    fn a_colour_puzzle_needs_the_right_colours() {
+        let text = "name: T\ncolour: a one 000000\ncolour: b two ffffff\n\nab\n";
+        let mut board = Board::new(Puzzle::parse(text).unwrap());
+        board.begin_stroke(0, 0, Mark::Fill(0));
+        board.extend_stroke(1, 0);
+        board.end_stroke();
+        assert!(!board.is_complete() && !board.row_possible(0));
+        tap(&mut board, 1, 0, Mark::Fill(1));
+        assert!(board.is_complete());
+    }
+
+    #[test]
+    fn auto_cross_follows_the_line_and_undoes_with_the_stroke() {
+        let mut board = board();
+        board.auto_cross = true;
+        tap(&mut board, 1, 1, Mark::Fill(0));
+        assert_eq!(
+            board.row(1),
+            [Cell::Crossed, Cell::Filled(0), Cell::Crossed]
+        );
+        board.undo();
+        assert_eq!(board.row(1), [Cell::Empty; 3]);
+        board.redo();
+
+        // Erasing the mark takes the automatic crosses away, but not the player's own.
+        tap(&mut board, 0, 2, Mark::Cross);
+        tap(&mut board, 1, 1, Mark::Fill(0));
+        assert_eq!(board.row(1), [Cell::Empty; 3]);
+        assert_eq!(board.cell(0, 2), Cell::Crossed);
+    }
+
+    #[test]
+    fn obvious_lines_fill_in_one_step_and_keep_marks() {
+        let mut board = board();
+        tap(&mut board, 0, 0, Mark::Cross);
+        assert!(board.has_obvious_lines());
+        board.fill_obvious_lines();
+        assert_eq!(
+            board.row(0),
+            [Cell::Crossed, Cell::Filled(0), Cell::Filled(0)]
+        );
+        assert_eq!(board.column(1), [Cell::Filled(0); 3]);
+        assert!(!board.has_obvious_lines());
+        board.undo();
+        assert_eq!(board.column(1), [Cell::Empty; 3]);
+    }
+
+    #[test]
+    fn a_keyboard_drag_can_stay_on_its_line() {
+        let mut board = board();
+        board.begin_stroke(0, 0, Mark::Fill(0));
+        assert_eq!(board.along_stroke((0, 1)), (0, 1));
+        board.extend_stroke(1, 0);
+        assert_eq!(board.along_stroke((1, 1)), (1, 0));
+    }
+
+    #[test]
+    fn a_lesson_waits_for_each_move() {
+        let text = "name: T\nstep: fill row 1 | A.\nstep: fill row 2 cells 1 | Mistake.\n\
+                    step: clear row 2 cells 1 | Undo.\nstep: finish | Go.\n\n###\n.#.\n";
+        let mut board = Board::new(Puzzle::parse(text).unwrap());
+        let seen = Seen::default();
+        let text = |board: &Board| board.step().unwrap().text.clone();
+        assert!(!board.advance_lesson(seen));
+        board.begin_stroke(0, 0, Mark::Fill(0));
+        board.extend_stroke(2, 0);
+        assert!(
+            !board.advance_lesson(seen),
+            "wait until the pencil is lifted"
+        );
+        board.end_stroke();
+        assert!(board.advance_lesson(seen));
+        assert_eq!(text(&board), "Mistake.");
+        tap(&mut board, 0, 1, Mark::Fill(0));
+        board.advance_lesson(seen);
+        assert_eq!(text(&board), "Undo.");
+        board.undo();
+        board.advance_lesson(seen);
+        assert_eq!(text(&board), "Go.");
+    }
+
+    #[test]
+    fn an_automatic_cross_can_be_erased_for_good() {
+        let mut board = board();
+        board.auto_cross = true;
+        tap(&mut board, 1, 1, Mark::Fill(0));
+        tap(&mut board, 0, 1, Mark::Cross);
+        assert_eq!(board.cell(0, 1), Cell::Empty);
+        // Finishing the column that crosses the row does not bring it back, nor does a new start.
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        assert_eq!(board.save().marks, ["1..", "-1+", "+.."]);
+        let mut again = Board::restore(board.puzzle().clone(), &board.save()).unwrap();
+        assert_eq!(again.slots, board.slots);
+        again.auto_cross = true;
+        tap(&mut again, 0, 2, Mark::Cross);
+        assert_eq!(again.cell(0, 1), Cell::Empty);
+
+        assert!(board.undo() && board.undo());
+        assert_eq!(board.cell(0, 1), Cell::Crossed);
+
+        // A cross erased from an unfinished line is still drawn when the line is finished.
+        let mut board = self::board();
+        board.auto_cross = true;
+        tap(&mut board, 0, 1, Mark::Cross);
+        tap(&mut board, 0, 1, Mark::Cross);
+        tap(&mut board, 1, 1, Mark::Fill(0));
+        assert_eq!(board.cell(0, 1), Cell::Crossed);
+    }
+}

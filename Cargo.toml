@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/glyphs_core", "crates/glyphs_check", "crates/glyphs_game"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+glyphs_core = { path = "crates/glyphs_core" }
+# Only the 2D and interface parts of Bevy; add "audio" when sound arrives.
+bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui"] }
+
+# Lightly optimise dependencies in debug builds, so Bevy runs smoothly without a very long first build.
+[profile.dev.package."*"]
+opt-level = 1
+
+# The rules are compared with brute force in tests, which is slow without optimisation.
+[profile.dev.package.glyphs_core]
+opt-level = 2
