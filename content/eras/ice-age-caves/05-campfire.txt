@@ -1,0 +1,14 @@
+name: Campfire
+note: Fire gave warmth, light and charcoal to draw with.
+step: fill row 5 | Numbers can have colours. This 5 is charcoal, the pencil you are holding. Fill the row.
+step: pencil 2 | The other clues are red. Click the red pencil, or press 2.
+step: fill row 4 | Fill this row in red. It can touch the charcoal, because only blocks of the same colour need a gap.
+step: finish | Finish the fire. The dots on each colour help if two colours look alike.
+colour: # charcoal 2b2622
+colour: r red-ochre a63a22
+
+..r..
+.rr..
+.rrr.
+rrrrr
+#####

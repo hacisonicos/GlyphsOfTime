@@ -1,0 +1,12 @@
+name: Spear point
+note: Ice Age hunters shaped stone into sharp points.
+step: fill row 3 | A 5 means five filled cells side by side. This row has only five cells, so hold the left button and drag across all of them.
+step: fill column 3 | Columns work the same way. Drag down this one.
+step: fill row 2 cells 2-4 | Columns 1 and 5 already have their single cell, so this 3 can only go in the middle. Fill it.
+step: finish | One row is left, and it works the same way. Numbers are crossed out as you complete them.
+
+..#..
+.###.
+#####
+.###.
+..#..

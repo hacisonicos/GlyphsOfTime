@@ -1,0 +1,16 @@
+name: Horse
+note: Cave painters used charcoal with red and yellow earth.
+colour: # charcoal 2b2622
+colour: r red-ochre a63a22
+colour: y yellow-ochre 8f5f0f
+
+......##..
+.....#yy#.
+....#yyyy.
+#..#yy.yy.
+#yyyyy....
+#yyyyyy...
+.yyyyyy...
+.y.yy.y...
+.#.##.#...
+rrrrrrrrrr

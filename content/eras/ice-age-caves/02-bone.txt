@@ -1,0 +1,11 @@
+name: Bone
+note: Bone was carved into tools and ornaments.
+step: cross row 1 cells 3 | Two numbers mean two blocks with a gap between them. 2, a gap and 2 take all five cells, so the middle one stays empty. Right-click it.
+step: fill row 1 cells 1-2,4-5 | Now fill the block on each side of the gap.
+step: finish | Use the same idea for the rest of the page.
+
+##.##
+#####
+.###.
+#####
+##.##
