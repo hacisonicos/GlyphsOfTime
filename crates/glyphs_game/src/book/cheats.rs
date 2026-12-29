@@ -29,13 +29,14 @@ pub fn cheat(
         KeyCode::Digit3,
         KeyCode::Digit4,
     ];
-    // Taking the key press keeps it from also choosing a pencil.
+    // Taking the key press keeps it from also choosing a pencil, or a saved game.
     let Some(key) = cheats.into_iter().find(|key| keys.clear_just_pressed(*key)) else {
         return;
     };
     // The same goes for what the key types, such as a `+` that would zoom.
     typed.clear();
     let pages: Vec<usize> = match book.screen {
+        Screen::Title | Screen::Menu => return,
         Screen::Page => vec![book.open],
         Screen::Chapters => book.pages_of(book.chosen).collect(),
         Screen::Shelf => {
@@ -203,5 +204,18 @@ mod tests {
         }
         app.update();
         assert!(!book(&mut app).is_solved());
+    }
+
+    #[test]
+    fn cheats_do_nothing_on_the_main_menu() {
+        let mut app = app();
+        book(&mut app).enter_era(0);
+        book(&mut app).show_menu();
+        book(&mut app).show_games();
+        let before = book(&mut app).save();
+        // `press` also checks that the number does not open a saved game.
+        press(&mut app, KeyCode::Digit1);
+        press(&mut app, KeyCode::Digit4);
+        assert_eq!(book(&mut app).save(), before);
     }
 }

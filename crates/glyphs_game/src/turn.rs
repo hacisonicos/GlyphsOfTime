@@ -1,5 +1,6 @@
 //! Turns pages and opens books. This only changes what is seen: the book itself is already at the
-//! new page when a turn starts, so the player never has to wait for it.
+//! new page when a turn starts, so the player never has to wait for it. Only the doors at the start
+//! of the game keep the menu behind them from being used until they are open.
 
 use bevy::{prelude::*, time::Real, window::RequestRedraw};
 
@@ -12,6 +13,9 @@ use crate::{
 
 const PAGE_SECONDS: f32 = 0.35;
 const BOOK_SECONDS: f32 = 0.7;
+const DOOR_SECONDS: f32 = 1.3;
+/// How long the doors stay closed when the game starts.
+const TITLE_SECONDS: f32 = 1.4;
 /// Everything that moves lies above the page underneath, and the cover above that.
 const LEAF: f32 = 40.0;
 const COVER: f32 = 80.0;
@@ -29,6 +33,8 @@ enum Kind {
     Page,
     /// A book comes off the shelf and opens, at its chapters or at one page.
     Cover { volume: usize, at_chapters: bool },
+    /// Two doors swing open, with the new screen behind them.
+    Doors,
 }
 
 /// The turn that is being shown, if any.
@@ -59,6 +65,14 @@ impl Turn {
         self.now.is_some()
     }
 
+    /// Whether the doors are opening. The menu behind them cannot be used yet, because a second
+    /// click or key would then choose something that the player has not seen.
+    pub(crate) fn moves_doors(&self) -> bool {
+        self.now
+            .as_ref()
+            .is_some_and(|turning| turning.kind == Kind::Doors)
+    }
+
     /// Whether the new page is on a sheet that still moves, with something else in its place.
     pub(crate) fn brings_page(&self) -> bool {
         self.now
@@ -87,7 +101,7 @@ impl Turn {
     /// The book whose cover has to be drawn for this turn, and how large.
     pub(crate) fn cover(&self, page: Rect) -> Option<(usize, Rect)> {
         match self.now.as_ref()?.kind {
-            Kind::Page => None,
+            Kind::Page | Kind::Doors => None,
             Kind::Cover {
                 volume,
                 at_chapters,
@@ -100,6 +114,10 @@ impl Turn {
 fn between(from: Place, to: Place, volume: usize) -> Option<(Kind, bool)> {
     use Screen::*;
     match (from.0, to.0) {
+        (Title, Menu) => Some((Kind::Doors, false)),
+        (Title, _) | (_, Title) => None,
+        // Another game may have been opened there.
+        (Menu, _) | (_, Menu) => None,
         (Page, Page) if from.1 == to.1 => None,
         (Page, Page) => Some((Kind::Page, to.1 < from.1)),
         (Chapters, Page) => Some((Kind::Page, false)),
@@ -139,6 +157,8 @@ pub struct Leaf {
     hidden_until: f32,
     /// Where it starts, and when it has grown to its full size.
     grows: Option<(Rect, f32)>,
+    /// Lies in the dark at first.
+    lights_up: bool,
 }
 
 fn ease(share: f32) -> f32 {
@@ -183,6 +203,9 @@ impl Leaf {
 
     /// How dark it gets while it stands away from the light.
     fn shade(&self, progress: f32) -> f32 {
+        if self.lights_up {
+            return 0.85 * (1.0 - ease(progress));
+        }
         0.35 * (self.angle(progress) * std::f32::consts::FRAC_PI_2).sin()
     }
 }
@@ -201,7 +224,21 @@ fn leaves(kind: Kind, page: Rect, place: Rect) -> Vec<Leaf> {
         gone,
         hidden_until: 0.0,
         grows: None,
+        lights_up: false,
     };
+    if kind == Kind::Doors {
+        let mut halves = (page, page);
+        halves.0.max.x = page.center().x;
+        halves.1.min.x = page.center().x;
+        // The room does not turn. It waits behind the doors.
+        let mut room = leaf(page, Hinge::Left, LEAF, 0.0, 0.0);
+        room.lights_up = true;
+        return vec![
+            leaf(halves.0, Hinge::Left, COVER, 0.0, 1.0),
+            leaf(halves.1, Hinge::Right, COVER, 0.0, 1.0),
+            room,
+        ];
+    }
     let Kind::Cover { at_chapters, .. } = kind else {
         return vec![leaf(page, Hinge::Left, LEAF, 0.0, 1.0)];
     };
@@ -231,6 +268,33 @@ fn leaves(kind: Kind, page: Rect, place: Rect) -> Vec<Leaf> {
     leaves
 }
 
+/// Starts the game with closed doors.
+pub fn show_doors(mut book: ResMut<Book>) {
+    book.show_title();
+}
+
+/// Opens the doors to the main menu after a moment, or as soon as the player does something.
+pub fn open_doors(
+    mut book: ResMut<Book>,
+    time: Res<Time<Real>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mut shown: Local<f32>,
+    mut again: MessageWriter<RequestRedraw>,
+) {
+    if book.screen() != Screen::Title {
+        return;
+    }
+    // The first updates can take long, while nothing is on the screen yet.
+    *shown += time.delta_secs().min(0.04);
+    let acts = keys.get_just_pressed().len() > 0 || buttons.get_just_pressed().len() > 0;
+    if acts || *shown >= TITLE_SECONDS {
+        book.leave_title();
+    } else {
+        again.write(RequestRedraw);
+    }
+}
+
 /// Ends the turn at once when the player does something else.
 pub fn hurry(
     mut turn: ResMut<Turn>,
@@ -256,9 +320,14 @@ pub fn begin(
     };
     turning.ready = true;
     let page = Rect::from_center_size(Vec2::ZERO, Layout::new(&book, area.0).page);
+    // The doors and the room behind them reach the edges of the window.
+    let page = match turning.kind {
+        Kind::Doors => Rect::from_center_size(Vec2::ZERO, area.0),
+        _ => page,
+    };
     let place = match turning.kind {
-        Kind::Page => page,
-        Kind::Cover { volume, .. } => volume_place(&book, page.size(), volume),
+        Kind::Page | Kind::Doors => page,
+        Kind::Cover { volume, .. } => volume_place(page.size(), volume),
     };
     let lifted = Rect::from_center_size(place.center() + Vec2::new(0.0, LIFT), place.size());
     let leaves = leaves(turning.kind, page, lifted);
@@ -279,6 +348,10 @@ pub fn begin(
             (_, Part::Cover) => Some(0),
             // Turning on, the old page moves away. Turning back, the new one returns.
             (Kind::Page, Part::Page) => (leaving != turning.back).then_some(0),
+            (Kind::Doors, Part::Page) if leaving => {
+                Some(usize::from(transform.translation.x > 0.0))
+            }
+            (Kind::Doors, Part::Page) => Some(2),
             // The shelf stays where it is.
             (Kind::Cover { .. }, Part::Page) if leaving != turning.back => None,
             (Kind::Cover { .. }, Part::Page) => {
@@ -333,6 +406,7 @@ pub fn animate(
     let seconds = match turning.kind {
         Kind::Page => PAGE_SECONDS,
         Kind::Cover { .. } => BOOK_SECONDS,
+        Kind::Doors => DOOR_SECONDS,
     };
     // The game sleeps between updates, so the first one can come after a long pause.
     turning.progress += time.delta_secs().min(0.04) / seconds;
@@ -475,7 +549,7 @@ mod tests {
         |book| book.previous_page(),
         |book| book.go_back(),
         |book| book.go_back(),
-        |book| book.go_back(),
+        |book| book.open_page(1),
     ];
 
     #[test]
@@ -496,6 +570,72 @@ mod tests {
             let mut leaves = app.world_mut().query::<&Leaf>();
             assert_eq!(leaves.iter(app.world()).count(), 0);
         }
+    }
+
+    #[test]
+    fn the_game_starts_with_doors_that_open() {
+        let start = |turns: bool| {
+            let mut app = app();
+            let mut book = app.world_mut().resource_mut::<Book>();
+            if !turns {
+                book.toggle_turning();
+            }
+            book.show_menu();
+            book.show_title();
+            // As if nothing had been drawn before.
+            app.insert_resource(Turn::default());
+            app.add_systems(Update, open_doors.after(hurry).before(page::redraw));
+            step(&mut app);
+            app
+        };
+        let screen = |app: &App| app.world().resource::<Book>().screen();
+        let mut app = start(true);
+        assert!(screen(&app) == Screen::Title && !turning(&app));
+        let mut frames = 0;
+        while screen(&app) == Screen::Title {
+            step(&mut app);
+            frames += 1;
+            assert!(frames < 120, "it takes less than two seconds");
+        }
+        assert!(frames > 60 && turning(&app));
+        // The room is behind the doors from the start, and each door has its own half.
+        step(&mut app);
+        let mut parts = app
+            .world_mut()
+            .query::<(&Drawing, Has<Leaving>, &ChildOf, &Transform)>();
+        let mut leaves = app.world_mut().query::<&Leaf>();
+        let mut doors = [0, 0];
+        for (_, leaving, sheet, at) in parts.iter(app.world()) {
+            let leaf = leaves.get(app.world(), sheet.parent()).unwrap();
+            assert_eq!(leaving, !leaf.lights_up);
+            if leaving {
+                assert!(leaf.sheet.contains(at.translation.truncate()));
+                doors[usize::from(leaf.hinge == Hinge::Right)] += 1;
+            }
+        }
+        assert!(doors.iter().all(|parts| *parts > 20));
+        while turning(&app) {
+            step(&mut app);
+        }
+        let menu = seen(&mut app);
+        assert!(!menu.is_empty() && menu.iter().all(|it| it.ends_with("false false")));
+
+        let mut app = start(true);
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.press(KeyCode::Enter);
+        step(&mut app);
+        assert_eq!(screen(&app), Screen::Menu, "a key opens them");
+        (0..5).for_each(|_| step(&mut app));
+        assert!(turning(&app));
+        app.insert_resource(Area(Vec2::new(700.0, 1000.0)));
+        step(&mut app);
+        assert!(!turning(&app), "a new size shows the menu at once");
+        assert!(seen(&mut app).iter().all(|it| it.ends_with("false false")));
+        let app = start(false);
+        assert!(
+            screen(&app) == Screen::Menu && !turning(&app),
+            "nothing moves"
+        );
     }
 
     #[test]
@@ -556,6 +696,102 @@ mod tests {
     }
 
     #[test]
+    fn nothing_stays_lit_when_a_key_opens_or_closes_a_panel() {
+        use crate::book::Panel;
+        let mut app = app();
+        app.init_resource::<Pointer>()
+            .init_resource::<Hover>()
+            .add_systems(Update, page::show_name.after(reorder));
+        go(&mut app, |book| {
+            book.toggle_turning();
+            book.open_page(1);
+        });
+        let mut lit = |panel: Option<Panel>, hover: Option<Button>| {
+            app.world_mut().resource_mut::<Book>().show_panel(panel);
+            if let Some(hover) = hover {
+                app.insert_resource(Hover(Some(hover)));
+            }
+            app.update();
+            pointed_out(&mut app).1
+        };
+        // The next page has a button on the page, and another one on the panel of a solved page.
+        assert!(lit(None, Some(Button::NextPage)));
+        assert!(!lit(Some(Panel::Finished), None), "the mouse is not there");
+        assert!(lit(Some(Panel::Finished), Some(Button::NextPage)));
+        assert!(lit(Some(Panel::Finished), None), "it is still there");
+        assert!(!lit(None, None), "the mouse is not there");
+    }
+
+    #[test]
+    fn shapes_that_overlap_have_an_order() {
+        use crate::{
+            book::{Panel, Slot},
+            layout::area_for_window,
+        };
+        // Bevy may draw two shapes at the same height in either order.
+        let screens: [Action; 8] = [
+            |book| book.show_title(),
+            |_| {},
+            |book| book.show_games(),
+            |book| book.show_panel(Some(Panel::Settings)),
+            |book| book.show_panel(Some(Panel::Credits)),
+            |book| {
+                book.show_games();
+                book.show_panel(Some(Panel::Erase(0)));
+            },
+            |book| {
+                book.resume();
+                book.show_panel(Some(Panel::Settings));
+            },
+            |book| {
+                book.resume();
+                book.show_panel(Some(Panel::Restart));
+            },
+        ];
+        for window in [
+            Vec2::new(1200.0, 800.0),
+            Vec2::new(640.0, 560.0),
+            Vec2::new(640.0, 1400.0),
+            Vec2::new(3440.0, 1440.0),
+        ] {
+            for (i, screen) in screens.iter().enumerate() {
+                let mut app = app();
+                app.insert_resource(Area(area_for_window(window)));
+                let mut book = app.world_mut().resource_mut::<Book>();
+                book.enter_era(0);
+                book.set_slot(1, Slot::Blocked);
+                book.show_menu();
+                screen(&mut book);
+                app.insert_resource(Turn::default());
+                app.update();
+                let on_page = !app.world().resource::<Book>().in_library();
+                let mut query = app.world_mut().query::<(&Drawing, &Sprite, &Transform)>();
+                let mut shapes: Vec<(f32, Color, Rect)> = query
+                    .iter(app.world())
+                    // Only upright ones, whose edges are easy to compare.
+                    .filter(|(.., at)| at.rotation == Quat::IDENTITY)
+                    // Of a puzzle page, only the panel over it.
+                    .filter(|(drawing, ..)| !on_page || drawing.0 == Part::Panel)
+                    .map(|(_, sprite, at)| {
+                        let size = sprite.custom_size.unwrap();
+                        let place = Rect::from_center_size(at.translation.truncate(), size);
+                        (at.translation.z, sprite.color, place)
+                    })
+                    .collect();
+                shapes.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (n, (height, colour, place)) in shapes.iter().enumerate() {
+                    let same = shapes[n + 1..].iter().take_while(|it| it.0 == *height);
+                    for (.., rect) in same.filter(|it| it.1 != *colour) {
+                        let shared = place.intersect(*rect);
+                        let clear = shared.width() < 0.1 || shared.height() < 0.1;
+                        assert!(clear, "screen {i}, {window}, {height}: {place:?}, {rect:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_resized_window_ends_the_turn() {
         for action in TRIP {
             let mut app = app();
@@ -581,6 +817,10 @@ mod tests {
         let mut app = app();
         go(&mut app, |book| book.choose_volume(1));
         assert!(!turning(&app));
+        for action in [Book::go_back as Action, Book::resume] {
+            go(&mut app, action);
+            assert!(!turning(&app), "the main menu is no part of a book");
+        }
         go(&mut app, |book| book.toggle_turning());
         for action in TRIP {
             go(&mut app, action);

@@ -69,7 +69,7 @@ pub fn app() -> App {
     .init_resource::<Hover>()
     .init_resource::<Turn>()
     .init_resource::<input::Hand>()
-    .add_systems(Startup, spawn_camera)
+    .add_systems(Startup, (spawn_camera, turn::show_doors))
     .add_systems(
         Update,
         (
@@ -80,7 +80,9 @@ pub fn app() -> App {
             input::scroll,
             input::keyboard,
             input::advance_lesson,
+            turn::open_doors,
             keep_time,
+            quit,
             // Not `or_else`, which would notice a new size too late if the book changed as well.
             page::redraw.run_if(resource_changed::<Book>.or_eager(resource_changed::<Area>)),
             turn::begin,
@@ -105,6 +107,12 @@ pub fn app() -> App {
 fn spawn_camera(mut commands: Commands, area: Res<Area>) {
     commands.spawn((Camera2d, projection(area.0)));
     page::spawn_highlights(&mut commands);
+}
+
+fn quit(book: Res<Book>, mut exit: MessageWriter<AppExit>) {
+    if book.wish() == Some(book::Wish::Quit) {
+        exit.write(AppExit::Success);
+    }
 }
 
 /// Counts time while the player is looking at the page.

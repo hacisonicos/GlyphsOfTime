@@ -13,8 +13,8 @@ use glyphs_core::{Goal, Mark, Step};
 
 use crate::{
     Area, Book, Hover, Pointer, Turn,
-    book::{Panel, Screen},
-    layout::{Button, Layout, chapter_beside, volume_towards, zoom_to},
+    book::{Panel, Screen, Slot, Wish},
+    layout::{Button, Layout, chapter_beside, choice_towards, volume_towards, zoom_to},
 };
 
 /// By place, because some keyboards need Shift to type digits.
@@ -97,6 +97,19 @@ fn press_button(book: &mut Book, area: Vec2, button: Button) {
                 book.open_page(page);
             }
         }
+        Button::Continue => book.resume(),
+        Button::NewGame => book.new_game(),
+        Button::LoadGame => book.show_games(),
+        Button::Credits => book.show_panel(Some(Panel::Credits)),
+        Button::Slot(slot) => book.pick_slot(slot),
+        Button::Erase(slot) => book.show_panel(Some(Panel::Erase(slot))),
+        Button::ConfirmErase => {
+            if let Some(Panel::Erase(slot)) = book.panel() {
+                book.wish_for(Wish::Erase(slot));
+            }
+        }
+        Button::Menu => book.show_menu(),
+        Button::Quit => book.wish_for(Wish::Quit),
     }
 }
 
@@ -148,8 +161,10 @@ pub fn mouse(
     if matches!(*hand, Hand::Key(_)) {
         return;
     }
-    let left = buttons.just_pressed(MouseButton::Left);
-    let right = buttons.just_pressed(MouseButton::Right);
+    // A click on the moving doors only hurries them, in `turn::hurry`.
+    let clicks = !turn.moves_doors();
+    let left = clicks && buttons.just_pressed(MouseButton::Left);
+    let right = clicks && buttons.just_pressed(MouseButton::Right);
     if last_move.is_none() && !left && !right && *hand == Hand::Free {
         return;
     }
@@ -212,6 +227,14 @@ pub fn mouse(
             }
             Some(Button::Page(page)) if book.chosen_page().is_some_and(|now| now != page) => {
                 book.choose_page(page);
+            }
+            Some(button)
+                if book.screen() == Screen::Menu
+                    && !matches!(button, Button::Erase(_))
+                    && book.menu_choice() != button
+                    && book.can_press(button) =>
+            {
+                book.choose_on_menu(button);
             }
             _ => {}
         }
@@ -344,8 +367,10 @@ fn printed(event: &KeyboardInput) -> Option<char> {
         KeyCode::KeyF => 'f',
         KeyCode::KeyG => 'g',
         KeyCode::KeyH => 'h',
+        KeyCode::KeyL => 'l',
         KeyCode::KeyN => 'n',
         KeyCode::KeyO => 'o',
+        KeyCode::KeyQ => 'q',
         KeyCode::KeyR => 'r',
         KeyCode::KeyS => 's',
         KeyCode::KeyT => 't',
@@ -363,6 +388,7 @@ pub fn keyboard(
     mut hand: ResMut<Hand>,
     mut book: ResMut<Book>,
     mut pointer: ResMut<Pointer>,
+    turn: Res<Turn>,
 ) {
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     // Holding an arrow key down repeats it.
@@ -394,7 +420,8 @@ pub fn keyboard(
             Panel::Settings => pressed('s'),
             Panel::Help => pressed('h'),
             Panel::Details => pressed('d'),
-            Panel::Restart => false,
+            Panel::Credits => pressed('c'),
+            Panel::Restart | Panel::Erase(_) => false,
             Panel::Finished => pressed('g'),
         };
         let digit = |key| panel == Panel::Settings && keys.just_pressed(key);
@@ -407,6 +434,8 @@ pub fn keyboard(
             && (pressed('n') || keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]))
         {
             book.way_on()
+        } else if matches!(panel, Panel::Erase(_)) && pressed('r') {
+            Button::ConfirmErase
         } else if panel == Panel::Finished && pressed('e') {
             Button::Eras
         } else if digit(KeyCode::Digit1) {
@@ -417,6 +446,53 @@ pub fn keyboard(
             Button::Progress
         } else if digit(KeyCode::Digit4) {
             Button::Turning
+        } else if digit(KeyCode::Digit5) && book.screen() != Screen::Menu {
+            Button::Menu
+        } else {
+            return;
+        };
+        press_button(&mut book, area.0, button);
+        return;
+    }
+
+    if book.screen() == Screen::Title || turn.moves_doors() {
+        // Any key opens the doors, or hurries them, in `turn::open_doors` and `turn::hurry`.
+        return;
+    }
+
+    if book.screen() == Screen::Menu {
+        if arrows != (0, 0) {
+            let direction = Vec2::new(arrows.0 as f32, -arrows.1 as f32);
+            let page = Layout::new(&book, area.0).page;
+            let choice = choice_towards(&book, page, direction);
+            book.choose_on_menu(choice);
+        }
+        let numbers = (0..).zip([KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3]);
+        let number = numbers.filter(|(_, key)| keys.just_pressed(*key)).last();
+        let on_games = book.shows_games();
+        let button = if let (Some((slot, _)), true) = (number, on_games) {
+            Button::Slot(slot)
+        } else if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) {
+            book.menu_choice()
+        } else if keys.any_just_pressed([KeyCode::Backspace, KeyCode::Delete])
+            && let Button::Slot(slot) = book.menu_choice()
+            && matches!(book.slot(slot), Slot::Game(_))
+        {
+            Button::Erase(slot)
+        } else if on_games && (pressed('e') || keys.just_pressed(KeyCode::Escape)) {
+            Button::Eras
+        } else if on_games {
+            return;
+        } else if pressed('n') {
+            Button::NewGame
+        } else if pressed('l') {
+            Button::LoadGame
+        } else if pressed('s') {
+            Button::Settings
+        } else if pressed('c') {
+            Button::Credits
+        } else if pressed('q') {
+            Button::Quit
         } else {
             return;
         };
@@ -1020,7 +1096,7 @@ mod tests {
         use KeyCode::*;
         let mut app = with_book(Book::history());
         // Keys for the page do nothing here, and locked books do not open.
-        press(&mut app, &[KeyF, KeyN, KeyE, ArrowRight, Enter]);
+        press(&mut app, &[KeyF, KeyN, ArrowRight, Enter]);
         assert_eq!(book(&app).screen(), Screen::Shelf);
         assert_eq!(book(&app).chosen_volume(), 1);
         press(&mut app, &[ArrowLeft, Enter]);
@@ -1036,11 +1112,112 @@ mod tests {
         );
         press(&mut app, &[KeyE, KeyE]);
         assert_eq!(book(&app).screen(), Screen::Shelf);
-        press(&mut app, &[KeyE]);
+        press(&mut app, &[KeyE, KeyE]);
+        assert_eq!(book(&app).screen(), Screen::Menu);
+        press(&mut app, &[Enter]);
         assert_eq!(
             (book(&app).screen(), book(&app).page_number()),
             (Screen::Page, 3)
         );
+    }
+
+    #[test]
+    fn opening_the_doors_does_not_also_press_the_menu() {
+        use crate::{page, turn};
+        // Two quick clicks or keys, with the second one while the doors are still moving.
+        let twice = |act: &dyn Fn(&mut App)| {
+            let mut book = Book::ice_age_caves();
+            book.show_menu();
+            book.show_title();
+            let mut app = with_book(book);
+            app.insert_resource(ClearColor(Color::BLACK))
+                .init_resource::<Assets<Font>>()
+                .init_resource::<crate::shelf::Fonts>()
+                .init_resource::<Time<bevy::time::Real>>()
+                .add_message::<bevy::window::RequestRedraw>()
+                .add_systems(
+                    Update,
+                    (
+                        turn::hurry.before(release_mouse),
+                        (
+                            turn::open_doors,
+                            page::redraw.run_if(resource_changed::<Book>),
+                            turn::begin,
+                            turn::animate,
+                        )
+                            .chain()
+                            .after(advance_lesson),
+                    ),
+                );
+            app.update();
+            act(&mut app);
+            assert_eq!(book_of(&app), (Screen::Menu, None, None));
+            assert!(app.world().resource::<Turn>().is_turning());
+            act(&mut app);
+            assert_eq!(book_of(&app), (Screen::Menu, None, None));
+            // It ends the movement, and then the menu works as always.
+            assert!(!app.world().resource::<Turn>().is_turning());
+            act(&mut app);
+            app
+        };
+        fn book_of(app: &App) -> (Screen, Option<Panel>, Option<Wish>) {
+            (book(app).screen(), book(app).panel(), book(app).wish())
+        }
+        let app = twice(&|app| press(app, &[KeyCode::Enter]));
+        assert_eq!(book(&app).screen(), Screen::Page);
+        let app = twice(&|app| press(app, &[KeyCode::KeyQ]));
+        assert_eq!(book(&app).wish(), Some(Wish::Quit));
+        let mut menu = Book::ice_age_caves();
+        menu.show_menu();
+        let at = Layout::new(&menu, AREA).button(Button::Settings).unwrap();
+        let app = twice(&|app| click(app, at.center()));
+        assert_eq!(book(&app).panel(), Some(Panel::Settings));
+    }
+
+    #[test]
+    fn the_main_menu_works_with_the_keyboard_and_the_mouse() {
+        use KeyCode::*;
+        let mut app = with_book(Book::ice_age_caves());
+        press(&mut app, &[KeyN, KeyS, Digit5]);
+        assert_eq!(book(&app).screen(), Screen::Menu);
+        assert_eq!(book(&app).panel(), None);
+        // There is no way to the main menu from itself.
+        press(&mut app, &[KeyS, Digit5, Escape]);
+        assert_eq!(book(&app).panel(), None);
+        press(&mut app, &[KeyC]);
+        assert_eq!(book(&app).panel(), Some(Panel::Credits));
+        press(&mut app, &[Escape, Digit1]);
+        assert_eq!(book(&app).screen(), Screen::Menu, "no games are in sight");
+        press(&mut app, &[ArrowDown, Enter]);
+        assert_eq!(book(&app).wish(), Some(Wish::Open(1)), "a new game");
+
+        // The saved games. There is nothing to erase in an empty place.
+        press(&mut app, &[KeyL, ArrowDown, Backspace]);
+        assert_eq!(book(&app).panel(), None);
+        press(&mut app, &[ArrowUp, Backspace, Escape]);
+        assert_eq!(book(&app).wish(), Some(Wish::Open(1)), "it was only asked");
+        press(&mut app, &[Backspace, KeyR]);
+        assert_eq!(book(&app).wish(), Some(Wish::Erase(0)));
+        press(&mut app, &[Escape]);
+        press(&mut app, &[KeyQ]);
+        assert!(book(&app).shows_games() && book(&app).wish() != Some(Wish::Quit));
+        press(&mut app, &[Escape, KeyQ]);
+        assert_eq!(book(&app).wish(), Some(Wish::Quit));
+        press(&mut app, &[KeyL, Digit1]);
+        let page = |app: &App| (book(app).screen(), book(app).page_number());
+        assert_eq!(page(&app), (Screen::Page, 2));
+
+        press(&mut app, &[KeyS, Digit5]);
+        click_button(&mut app, Button::LoadGame);
+        let erase = layout(&app).button(Button::Erase(0)).unwrap().center();
+        move_mouse(&mut app, erase);
+        mouse_button(&mut app, ButtonInput::press);
+        assert_eq!(book(&app).panel(), Some(Panel::Erase(0)));
+        mouse_button(&mut app, ButtonInput::release);
+        click_button(&mut app, Button::Close);
+        click_button(&mut app, Button::Eras);
+        click_button(&mut app, Button::Continue);
+        assert_eq!(page(&app), (Screen::Page, 2));
     }
 
     #[test]
@@ -1052,6 +1229,18 @@ mod tests {
         assert!(!book(&app).auto_cross());
         press(&mut app, &[KeyS, KeyO]);
         assert!(book(&app).is_solved(), "every line of this page is obvious");
+    }
+
+    #[test]
+    fn numbers_on_the_settings_pick_no_colours_or_notes() {
+        use KeyCode::*;
+        let mut app = app(&["name: T\ncolour: a one 000000\ncolour: b two ffffff\n\nab\n"]);
+        let before = book(&app).mark();
+        press(&mut app, &[KeyS, Digit1, Digit2, Digit3, Digit4]);
+        assert_eq!(book(&app).mark(), before);
+        press(&mut app, &[Digit5]);
+        assert_eq!(book(&app).screen(), Screen::Menu);
+        assert_eq!(book(&app).mark(), before);
     }
 
     #[test]

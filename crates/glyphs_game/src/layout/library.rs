@@ -19,9 +19,13 @@ const PLANK: f32 = 12.0;
 pub struct Library {
     /// The boards the books stand on.
     pub planks: Vec<Rect>,
-    /// The two pages of the open book: the contents, and the chosen chapter.
+    /// The two pages of the open book: the contents, and the chosen chapter. On the main menu:
+    /// the whole room, and the niche with the menu.
     pub sheets: Vec<Rect>,
+    /// The picture of the open book, or a row with all of them on the main menu.
     pub emblem: Option<Rect>,
+    /// The name of the game on the main menu.
+    pub heading: Rect,
     /// What the book is about.
     pub about: Rect,
     /// What the chosen chapter is about.
@@ -32,19 +36,21 @@ pub struct Library {
 
 pub fn arrange(book: &Book, page: Vec2) -> (Vec<(Button, Rect)>, Library) {
     match book.screen() {
+        Screen::Title => (Vec::new(), super::menu::room(page)),
+        Screen::Menu => super::menu::arrange(book, page),
         Screen::Page => default(),
-        Screen::Shelf => shelf(book, page),
+        Screen::Shelf => shelf(page),
         Screen::Chapters => chapters(book, page),
     }
 }
 
-fn shelf(book: &Book, page: Vec2) -> (Vec<(Button, Rect)>, Library) {
+fn shelf(page: Vec2) -> (Vec<(Button, Rect)>, Library) {
     let (left, right) = (-page.x / 2.0 + PAD, page.x / 2.0 - PAD);
     let (top, bottom) = (page.y / 2.0 - PAD, -page.y / 2.0 + PAD);
-    let mut buttons = vec![(Button::Settings, rect(right - ICON, top, ICON, 36.0))];
-    if book.can_go_back() {
-        buttons.push((Button::Eras, rect(left, top, ICON, 36.0)));
-    }
+    let mut buttons = vec![
+        (Button::Settings, rect(right - ICON, top, ICON, 36.0)),
+        (Button::Eras, rect(left, top, ICON, 36.0)),
+    ];
     let width = (right - left).min(760.0);
     let about = rect(-width / 2.0, bottom + 3.0 * LINE, width, 3.0 * LINE);
     let room = Rect::new(left, about.max.y + 14.0, right, top - 76.0);
@@ -95,8 +101,8 @@ pub fn spread(page: Rect) -> (Rect, Rect) {
 }
 
 /// Where a book stands on the shelf, also while something else is shown.
-pub fn volume_place(book: &Book, page: Vec2, volume: usize) -> Rect {
-    let (buttons, _) = shelf(book, page);
+pub fn volume_place(page: Vec2, volume: usize) -> Rect {
+    let (buttons, _) = shelf(page);
     let place = buttons
         .iter()
         .find(|(button, _)| *button == Button::Volume(volume));
@@ -186,8 +192,7 @@ fn chapters(book: &Book, page: Vec2) -> (Vec<(Button, Rect)>, Library) {
 
 /// The book to choose when an arrow key is pressed: the nearest one in that direction.
 pub fn volume_towards(book: &Book, page: Vec2, direction: Vec2) -> usize {
-    let from = book.chosen_volume();
-    let (buttons, _) = shelf(book, page);
+    let (buttons, _) = shelf(page);
     let places: Vec<(usize, Vec2)> = buttons
         .iter()
         .filter_map(|(button, rect)| match button {
@@ -195,17 +200,24 @@ pub fn volume_towards(book: &Book, page: Vec2, direction: Vec2) -> usize {
             _ => None,
         })
         .collect();
-    let start = places[from].1;
+    nearest(&places, book.chosen_volume(), direction)
+}
+
+/// The nearest of these places in a direction, or the same one if there is none.
+pub(super) fn nearest<T: Copy + PartialEq>(places: &[(T, Vec2)], from: T, direction: Vec2) -> T {
+    let Some((_, start)) = places.iter().find(|(place, _)| *place == from) else {
+        return from;
+    };
     places
         .iter()
-        .map(|(volume, at)| (*volume, *at - start))
+        .map(|(place, at)| (*place, *at - *start))
         .filter(|(_, way)| way.dot(direction) > 1.0)
         // Straight ahead is better than off to the side.
         .min_by(|(_, a), (_, b)| {
             let cost = |way: &Vec2| way.dot(direction) + 2.0 * way.perp_dot(direction).abs();
             cost(a).total_cmp(&cost(b))
         })
-        .map_or(from, |(volume, _)| volume)
+        .map_or(from, |(place, _)| place)
 }
 
 /// The chapter before or after the chosen one in the same book.
