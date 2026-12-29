@@ -5,20 +5,52 @@ use crate::{
     line_satisfied, mirrored_line_possible, obvious_line,
 };
 
+/// A sign the player can put on an empty tile as a note to themself, by its place in `SIGNS`.
+/// Signs mean nothing to the rules.
+pub type Sign = u8;
+
+/// Saved games store the place of a sign in this list, so only add to the end.
+pub const SIGNS: [&str; 4] = ["O", "?", "A", "B"];
+
 /// What the player is drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
     Fill(Colour),
     Cross,
+    Sign(Sign),
+}
+
+/// What a stroke looks for on a tile, and what it puts there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    Cell(Cell),
+    /// An empty tile with this sign, or with none.
+    Sign(Option<Sign>),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Slot {
     cell: Cell,
+    /// Stays under a cross that the game drew, in case the game takes that away again.
+    sign: Option<Sign>,
     /// The game drew this cross itself, so it may also take it away.
     automatic: bool,
     /// The player erased a cross here from a finished line, so the game must not draw it again.
     erased: bool,
+}
+
+impl Slot {
+    fn looks_like(&self, look: Look) -> bool {
+        match look {
+            Look::Cell(cell) => self.cell == cell,
+            Look::Sign(sign) => self.cell == Cell::Empty && self.sign == sign,
+        }
+    }
+
+    /// The sign that can be seen.
+    fn shown_sign(&self) -> Option<Sign> {
+        self.sign.filter(|_| self.cell == Cell::Empty)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -39,8 +71,8 @@ enum Axis {
 struct Stroke {
     start: (usize, usize),
     axis: Option<Axis>,
-    from: Cell,
-    to: Cell,
+    from: Look,
+    to: Look,
     changes: Vec<Change>,
     /// The cell the drag has reached.
     end: (usize, usize),
@@ -63,6 +95,10 @@ pub struct SavedBoard {
     pub marks: Vec<String>,
     /// The page under the tracing paper, or empty if there is no tracing paper.
     pub under_tracing: Vec<String>,
+    /// Rows of `.` and the numbers of the signs. Empty if there are none.
+    pub signs: Vec<String>,
+    pub signs_under_tracing: Vec<String>,
+    pub moves: usize,
 }
 
 /// What the player is doing outside the grid, for lessons that ask about it.
@@ -82,6 +118,7 @@ pub struct Board {
     redo: Vec<Vec<Change>>,
     step: usize,
     tracing: Option<Tracing>,
+    moves: usize,
     /// Cross out the empty cells of a line as soon as its clue is met.
     pub auto_cross: bool,
 }
@@ -98,6 +135,7 @@ impl Board {
             redo: Vec::new(),
             step: 0,
             tracing: None,
+            moves: 0,
             auto_cross: false,
         }
     }
@@ -116,10 +154,24 @@ impl Board {
                 .map(|row| row.iter().map(letter).collect())
                 .collect()
         };
+        let signs = |slots: &[Slot]| {
+            if slots.iter().all(|slot| slot.sign.is_none()) {
+                return Vec::new();
+            }
+            let letter = |slot: &Slot| slot.sign.map_or('.', |sign| char::from(b'1' + sign));
+            slots
+                .chunks(self.puzzle.width())
+                .map(|row| row.iter().map(letter).collect())
+                .collect()
+        };
+        let under = self.tracing.as_ref().map(|tracing| &tracing.slots);
         SavedBoard {
             step: self.step,
             marks: rows(&self.slots),
-            under_tracing: self.tracing.as_ref().map_or(Vec::new(), |t| rows(&t.slots)),
+            under_tracing: under.map_or(Vec::new(), |slots| rows(slots)),
+            signs: signs(&self.slots),
+            signs_under_tracing: under.map_or(Vec::new(), |slots| signs(slots)),
+            moves: self.moves,
         }
     }
 
@@ -127,20 +179,24 @@ impl Board {
     /// happen when a puzzle was changed after the game was saved.
     pub fn restore(puzzle: Puzzle, saved: &SavedBoard) -> Option<Self> {
         let mut board = Self::new(puzzle);
-        board.slots = board.read_marks(&saved.marks)?;
+        board.slots = board.read_marks(&saved.marks, &saved.signs)?;
         if !saved.under_tracing.is_empty() {
             board.tracing = Some(Tracing {
-                slots: board.read_marks(&saved.under_tracing)?,
+                slots: board.read_marks(&saved.under_tracing, &saved.signs_under_tracing)?,
                 undo_steps: 0,
             });
         }
         board.step = saved.step.min(board.puzzle.steps.len());
+        board.moves = saved.moves;
         Some(board)
     }
 
-    fn read_marks(&self, rows: &[String]) -> Option<Vec<Slot>> {
+    fn read_marks(&self, rows: &[String], signs: &[String]) -> Option<Vec<Slot>> {
         let (width, height) = (self.puzzle.width(), self.puzzle.height());
-        if rows.len() != height || rows.iter().any(|row| row.chars().count() != width) {
+        let fits = |rows: &[String]| {
+            rows.len() == height && rows.iter().all(|row| row.chars().count() == width)
+        };
+        if !fits(rows) || !signs.is_empty() && !fits(signs) {
             return None;
         }
         let slot = |letter| {
@@ -158,6 +214,7 @@ impl Board {
             };
             Some(Slot {
                 cell,
+                sign: None,
                 automatic: letter == '+',
                 erased: letter == '-',
             })
@@ -167,6 +224,14 @@ impl Board {
             .flat_map(|row| row.chars())
             .map(slot)
             .collect::<Option<_>>()?;
+        let letters = signs.iter().flat_map(|row| row.chars());
+        for (slot, letter) in slots.iter_mut().zip(letters) {
+            slot.sign = match letter {
+                '.' => None,
+                '1'..='9' => Some(letter as u8 - b'1').filter(|&s| usize::from(s) < SIGNS.len()),
+                _ => return None,
+            };
+        }
         place_finds(&self.puzzle, &mut slots);
         Some(slots)
     }
@@ -189,6 +254,53 @@ impl Board {
 
     pub fn cell(&self, x: usize, y: usize) -> Cell {
         self.slots[self.index(x, y)].cell
+    }
+
+    /// The sign the player sees on this tile.
+    pub fn sign(&self, x: usize, y: usize) -> Option<Sign> {
+        self.slots[self.index(x, y)].shown_sign()
+    }
+
+    pub fn has_signs(&self) -> bool {
+        self.slots.iter().any(|slot| slot.shown_sign().is_some())
+    }
+
+    /// Takes every sign off the page, as one undo step.
+    pub fn clear_signs(&mut self) {
+        self.end_stroke();
+        let mut changes = Vec::new();
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if slot.sign.is_some() {
+                let to = Slot {
+                    sign: None,
+                    ..*slot
+                };
+                changes.push(Change {
+                    index,
+                    from: *slot,
+                    to,
+                });
+                *slot = to;
+            }
+        }
+        if !changes.is_empty() {
+            self.record(changes);
+        }
+    }
+
+    /// How many times the player has filled, crossed out or erased something. A drag is one
+    /// move. Signs are only thoughts, so they are not counted, and undo takes nothing back.
+    pub fn moves(&self) -> usize {
+        self.moves
+    }
+
+    /// Whether starting again would change anything.
+    pub fn is_started(&self) -> bool {
+        self.moves > 0 || self.step > 0 || self.is_tracing() || {
+            let mut fresh = vec![Slot::default(); self.slots.len()];
+            place_finds(&self.puzzle, &mut fresh);
+            self.slots != fresh
+        }
     }
 
     fn row(&self, y: usize) -> Vec<Cell> {
@@ -250,16 +362,24 @@ impl Board {
     pub fn begin_stroke(&mut self, x: usize, y: usize, mark: Mark) {
         self.end_stroke();
         // A stroke that starts on a find leaves it alone and marks the empty cells after it.
-        let from = if self.is_find(x, y) {
+        let cell = if self.is_find(x, y) {
             Cell::Empty
         } else {
             self.cell(x, y)
         };
-        let to = match mark {
-            Mark::Fill(colour) if from == Cell::Filled(colour) => Cell::Empty,
-            Mark::Fill(colour) => Cell::Filled(colour),
-            Mark::Cross if from == Cell::Crossed => Cell::Empty,
-            Mark::Cross => Cell::Crossed,
+        let (from, to) = match mark {
+            Mark::Fill(colour) if cell == Cell::Filled(colour) => {
+                (Look::Cell(cell), Look::Cell(Cell::Empty))
+            }
+            Mark::Fill(colour) => (Look::Cell(cell), Look::Cell(Cell::Filled(colour))),
+            Mark::Cross if cell == Cell::Crossed => (Look::Cell(cell), Look::Cell(Cell::Empty)),
+            Mark::Cross => (Look::Cell(cell), Look::Cell(Cell::Crossed)),
+            // Signs never replace real marks: such a stroke only reaches the empty tiles.
+            Mark::Sign(sign) => {
+                let now = self.sign(x, y);
+                let to = (now != Some(sign)).then_some(sign);
+                (Look::Sign(now), Look::Sign(to))
+            }
         };
         self.stroke = Some(Stroke {
             start: (x, y),
@@ -311,15 +431,26 @@ impl Board {
         let stroke = self.stroke.as_ref()?;
         let (x, y) = stroke.start;
         let (line, start, end) = match stroke.axis? {
-            Axis::Row => (self.row(y), x, stroke.end.0),
-            Axis::Column => (self.column(x), y, stroke.end.1),
+            Axis::Row => (
+                (0..self.puzzle.width()).map(|x| (x, y)).collect(),
+                x,
+                stroke.end.0,
+            ),
+            Axis::Column => {
+                let cells: Vec<_> = (0..self.puzzle.height()).map(|y| (x, y)).collect();
+                (cells, y, stroke.end.1)
+            }
         };
+        let same: Vec<bool> = line
+            .into_iter()
+            .map(|(x, y)| self.slots[self.index(x, y)].looks_like(stroke.to))
+            .collect();
         // A find of another colour, where the stroke may start, is not part of the block.
-        let at = if line[start] == stroke.to { start } else { end };
-        let count = if line[at] == stroke.to && matches!(stroke.to, Cell::Filled(_)) {
-            let same = |cell: &&Cell| **cell == stroke.to;
-            let before = line[..at].iter().rev().take_while(same).count();
-            before + line[at..].iter().take_while(same).count()
+        let at = if same[start] { start } else { end };
+        let is_block = matches!(stroke.to, Look::Cell(Cell::Filled(_)) | Look::Sign(Some(_)));
+        let count = if same[at] && is_block {
+            let before = same[..at].iter().rev().take_while(|same| **same).count();
+            before + same[at..].iter().take_while(|same| **same).count()
         } else {
             stroke.changes.len()
         };
@@ -359,12 +490,16 @@ impl Board {
         let index = self.index(x, y);
         let slot = &mut self.slots[index];
         if let Some(stroke) = &mut self.stroke
-            && slot.cell == stroke.from
+            && slot.looks_like(stroke.from)
         {
-            let to = Slot {
-                cell: stroke.to,
-                automatic: false,
-                erased: (stroke.from, stroke.to) == (Cell::Crossed, Cell::Empty),
+            let to = match stroke.to {
+                Look::Cell(cell) => Slot {
+                    cell,
+                    sign: None,
+                    automatic: false,
+                    erased: (slot.cell, cell) == (Cell::Crossed, Cell::Empty),
+                },
+                Look::Sign(sign) => Slot { sign, ..*slot },
             };
             stroke.changes.push(Change {
                 index,
@@ -382,15 +517,20 @@ impl Board {
         let columns: Vec<bool> = (0..width).map(|x| self.column_met(x)).collect();
         let (mut row_touched, mut column_touched) =
             (vec![false; rows.len()], vec![false; columns.len()]);
-        for change in &changes {
+        let real = |change: &&Change| change.from.cell != change.to.cell;
+        for change in changes.iter().filter(real) {
             row_touched[change.index / width] = true;
             column_touched[change.index % width] = true;
         }
+        self.moves += usize::from(changes.iter().any(|change| real(&change)));
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let (x, y) = (index % width, index / width);
             let to = if (slot.automatic || slot.erased) && !rows[y] && !columns[x] {
                 // The line is not finished, so nothing about its automatic crosses applies.
-                Slot::default()
+                Slot {
+                    sign: slot.sign,
+                    ..Slot::default()
+                }
             } else if self.auto_cross
                 && slot.cell == Cell::Empty
                 && !slot.erased
@@ -398,6 +538,7 @@ impl Board {
             {
                 Slot {
                     cell: Cell::Crossed,
+                    sign: slot.sign,
                     automatic: true,
                     erased: false,
                 }
@@ -430,9 +571,10 @@ impl Board {
     /// Whether this cell was changed on the tracing paper.
     pub fn is_traced(&self, x: usize, y: usize) -> bool {
         let index = self.index(x, y);
-        self.tracing
-            .as_ref()
-            .is_some_and(|tracing| tracing.slots[index].cell != self.slots[index].cell)
+        self.tracing.as_ref().is_some_and(|tracing| {
+            let (old, new) = (tracing.slots[index], self.slots[index]);
+            (old.cell, old.shown_sign()) != (new.cell, new.shown_sign())
+        })
     }
 
     /// Lays tracing paper on the page. Marks work as usual until it is kept or discarded.
@@ -538,14 +680,26 @@ impl Board {
         }
     }
 
+    /// The same for a new page. The game does this, so it is not a move of the player.
+    pub fn start_with_obvious_lines(&mut self) {
+        let moves = self.moves;
+        self.fill_obvious_lines();
+        self.moves = moves;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        let kept = self.tracing.as_ref().map_or(0, |t| t.undo_steps);
+        self.undo.len() > kept
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     /// Returns whether there was anything to undo. On tracing paper, only traced marks are undone.
     pub fn undo(&mut self) -> bool {
         self.end_stroke();
-        let kept = self
-            .tracing
-            .as_ref()
-            .map_or(0, |tracing| tracing.undo_steps);
-        if self.undo.len() <= kept {
+        if !self.can_undo() {
             return false;
         }
         let Some(changes) = self.undo.pop() else {
@@ -609,6 +763,7 @@ impl Board {
             Goal::Zoom => seen.zoomed,
             Goal::LookAround => seen.looked_around,
             Goal::Trace => self.is_tracing(),
+            Goal::Sign => self.has_signs(),
             Goal::Finish => false,
         }
     }
@@ -710,6 +865,95 @@ mod tests {
         assert_eq!(board.cell(1, 1), Cell::Filled(0));
         assert!(board.undo() && board.undo());
         assert_eq!(board.row(0), [Cell::Empty; 3]);
+    }
+
+    #[test]
+    fn signs_are_notes_that_the_rules_never_see() {
+        let text = "name: T\n\n##..\n#.##\n";
+        let mut board = Board::new(Puzzle::parse(text).unwrap());
+        board.auto_cross = true;
+        // Two rows of four signs would break every clue if they counted.
+        for y in 0..2 {
+            board.begin_stroke(0, y, Mark::Sign(1));
+            board.extend_stroke(3, y);
+            assert_eq!(board.drag_count(), Some(((3, y), 4)));
+            board.end_stroke();
+        }
+        assert_eq!(board.sign(2, 0), Some(1));
+        assert!((0..2).all(|y| board.row_possible(y) && board.row(y) == [Cell::Empty; 4]));
+        assert!((0..4).all(|x| board.column_possible(x)));
+        assert_eq!(board.moves(), 0, "thinking is free");
+
+        // Marks cover signs, and signs leave marks alone.
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        assert_eq!((board.sign(0, 0), board.moves()), (None, 1));
+        board.begin_stroke(0, 0, Mark::Sign(0));
+        board.extend_stroke(3, 0);
+        board.end_stroke();
+        assert_eq!(board.cell(0, 0), Cell::Filled(0));
+        assert_eq!(board.sign(1, 0), Some(1), "only free tiles take a new sign");
+
+        // Finishing the row crosses out its signs, and undo brings them back.
+        tap(&mut board, 1, 0, Mark::Fill(0));
+        assert_eq!((board.cell(2, 0), board.sign(2, 0)), (Cell::Crossed, None));
+        tap(&mut board, 1, 0, Mark::Fill(0));
+        assert_eq!((board.cell(2, 0), board.sign(2, 0)), (Cell::Empty, Some(1)));
+        board.undo();
+        board.undo();
+        assert_eq!(board.sign(1, 0), Some(1));
+
+        // The same sign again erases it, another one replaces it.
+        tap(&mut board, 3, 1, Mark::Sign(1));
+        tap(&mut board, 2, 1, Mark::Sign(3));
+        assert_eq!((board.sign(3, 1), board.sign(2, 1)), (None, Some(3)));
+        board.clear_signs();
+        assert!(!board.has_signs());
+        board.undo();
+        assert_eq!(board.sign(2, 1), Some(3));
+
+        // They do not stand in the way of a solution.
+        for (x, y) in [(1, 0), (0, 1), (2, 1), (3, 1)] {
+            tap(&mut board, x, y, Mark::Fill(0));
+        }
+        assert!(board.is_complete());
+    }
+
+    #[test]
+    fn signs_and_moves_are_saved_also_under_tracing_paper() {
+        let mut board = board();
+        assert!(!board.is_started());
+        tap(&mut board, 0, 1, Mark::Sign(2));
+        assert!(board.is_started());
+        tap(&mut board, 1, 1, Mark::Fill(0));
+        board.start_tracing();
+        tap(&mut board, 2, 1, Mark::Sign(3));
+        assert!(board.is_traced(2, 1) && !board.is_traced(0, 1));
+        let saved = board.save();
+        assert_eq!(saved.signs, ["...", "3.4", "..."]);
+        assert_eq!(saved.signs_under_tracing, ["...", "3..", "..."]);
+        let mut again = Board::restore(board.puzzle().clone(), &saved).unwrap();
+        assert_eq!(again.save(), saved);
+        assert_eq!(again.moves(), 1);
+        again.discard_tracing();
+        assert_eq!((again.sign(0, 1), again.sign(2, 1)), (Some(2), None));
+
+        for bad in ["x..", ".."] {
+            let mut saved = saved.clone();
+            saved.signs[0] = bad.into();
+            assert!(Board::restore(board.puzzle().clone(), &saved).is_none());
+        }
+    }
+
+    #[test]
+    fn a_drag_is_one_move_and_undo_takes_none_back() {
+        let mut board = board();
+        board.begin_stroke(0, 0, Mark::Fill(0));
+        board.extend_stroke(2, 0);
+        board.end_stroke();
+        tap(&mut board, 0, 1, Mark::Cross);
+        assert_eq!(board.moves(), 2);
+        board.undo();
+        assert_eq!(board.moves(), 2);
     }
 
     #[test]

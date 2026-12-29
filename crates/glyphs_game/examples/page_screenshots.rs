@@ -16,7 +16,8 @@ use bevy::{
 };
 use glyphs_core::{Cell, Mark, solve_by_lines};
 use glyphs_game::{
-    Area, Book,
+    Area, Book, Turn,
+    book::{Panel, Screen},
     layout::{Button, Layout},
 };
 
@@ -39,7 +40,10 @@ enum Step {
     /// Presses the key with this letter.
     Key(KeyCode, &'static str),
     Check(&'static str, fn(&Book) -> bool),
+    /// Waits until everything lies still.
     Picture(&'static str),
+    /// Takes a picture when a page has turned this far.
+    Midway(&'static str, f32),
 }
 
 #[derive(Resource)]
@@ -51,6 +55,8 @@ struct Script {
     release_next: bool,
     /// Steps to play before the rest of the script.
     next: Vec<Step>,
+    /// Where the script has put the mouse.
+    mouse: Option<Vec2>,
 }
 
 fn main() {
@@ -65,7 +71,7 @@ fn main() {
     let steps = script();
     let pictures_left = steps
         .iter()
-        .filter(|s| matches!(s, Step::Picture(_)))
+        .filter(|s| matches!(s, Step::Picture(_) | Step::Midway(..)))
         .count();
     app.insert_resource(WinitSettings::continuous())
         .insert_resource(Script {
@@ -75,6 +81,7 @@ fn main() {
             pictures_left,
             release_next: false,
             next: Vec::new(),
+            mouse: None,
         })
         .add_systems(Startup, ignore_real_mouse)
         .add_systems(PreUpdate, play.after(InputSystems));
@@ -99,10 +106,23 @@ fn script() -> Vec<Step> {
     };
     let click = |x, y| drag(left, (x, y), (x, y));
     let mut steps = vec![
-        Picture("00-tree"),
+        Picture("00-shelf"),
+        Click(Button::Volume(1)),
+        Check("a locked book stays closed", |book| {
+            book.screen() == Screen::Shelf
+        }),
+        Picture("00-shelf-locked"),
+        Click(Button::Volume(0)),
+        Midway("50-cover-lifts", 0.25),
+        Midway("51-cover-opens", 0.6),
+        Midway("52-contents-unfold", 0.85),
+        Picture("00-chapters"),
         Click(Button::Era(1)),
-        Check("a locked era stays closed", Book::tree_open),
+        Picture("00-chapter-locked"),
+        Click(Button::Play),
+        Check("a locked chapter stays closed", Book::in_library),
         Click(Button::Era(0)),
+        Click(Button::Play),
     ];
 
     // Turn through a book of our own to know every answer in advance.
@@ -116,34 +136,47 @@ fn script() -> Vec<Step> {
         let special = 100 * era + page;
         if special == 101 {
             steps.push(Click(Button::Eras));
-            steps.push(Picture("18-tree-unlocked"));
+            steps.push(Picture("18-chapters-solved"));
             steps.push(Click(Button::Settings));
-            steps.push(Picture("19-tree-settings"));
-            steps.push(Click(Button::Settings));
+            steps.push(Picture("19-chapters-settings"));
+            steps.push(Click(Button::Close));
             for (name, width, height) in [
-                ("20-tree-smallest", 640.0, 560.0),
-                ("21-tree-portrait", 700.0, 1000.0),
+                ("20-chapters-smallest", 640.0, 560.0),
+                ("21-chapters-portrait", 700.0, 1000.0),
+            ] {
+                steps.push(Resize(width, height));
+                steps.push(Picture(name));
+            }
+            steps.push(Click(Button::Eras));
+            steps.push(Midway("54-book-closes", 0.4));
+            for (name, width, height) in [
+                ("20-shelf-smallest", 640.0, 560.0),
+                ("21-shelf-portrait", 700.0, 1000.0),
             ] {
                 steps.push(Resize(width, height));
                 steps.push(Picture(name));
             }
             steps.push(Resize(1200.0, 800.0));
+            steps.push(Click(Button::Volume(0)));
             steps.push(Click(Button::Era(1)));
-            book.show_tree();
+            steps.push(Click(Button::Play));
             book.enter_era(1);
             steps.push(Check("the new era opens", |book| {
-                !book.tree_open() && book.era().name == "First farmers"
+                !book.in_library() && book.era().name == "First farmers"
             }));
             steps.push(Picture("22-finds"));
         }
         if special == 201 {
             steps.push(Click(Button::Eras));
-            steps.push(Picture("26-tree-egypt"));
-            steps.push(Click(Button::Era(2)));
-            book.show_tree();
+            steps.push(Click(Button::Eras));
+            steps.push(Picture("26-shelf-second-book"));
+            steps.push(Click(Button::Volume(1)));
+            steps.push(Picture("26-second-book"));
+            // Clicking a page opens it.
+            steps.push(Click(Button::Page(12)));
             book.enter_era(2);
             steps.push(Check("Ancient Egypt opens", |book| {
-                !book.tree_open() && book.era().name == "Ancient Egypt"
+                !book.in_library() && book.era().name == "Ancient Egypt"
             }));
             steps.push(Picture("27-fold-lesson"));
             steps.extend(drag(left, (0, 0), (2, 0)));
@@ -165,6 +198,12 @@ fn script() -> Vec<Step> {
         }
         if special == 203 {
             steps.push(Picture("28-fold"));
+            steps.push(Click(Button::Tip));
+            steps.push(Picture("55-tip"));
+            steps.push(Resize(640.0, 560.0));
+            steps.push(Picture("62-tip-smallest"));
+            steps.push(Resize(1200.0, 800.0));
+            steps.push(Click(Button::Tip));
         }
         match special {
             1 => {
@@ -214,11 +253,50 @@ fn script() -> Vec<Step> {
                 steps.push(Key(KeyCode::KeyZ, "z"));
                 steps.push(Click(Button::Settings));
                 steps.push(Picture("05-settings"));
-                steps.push(Click(Button::Settings));
+                steps.push(Click(Button::Close));
             }
             5 => {
                 steps.extend(drag(left, (0, 4), (4, 4)));
                 steps.push(Picture("06-pencil-lesson"));
+            }
+            6 => {
+                steps.push(Picture("38-sign-lesson"));
+                for (sign, y) in [(0, 0), (1, 1), (2, 2), (3, 3)] {
+                    steps.push(Click(Button::Notes));
+                    if sign == 0 {
+                        steps.push(Picture("43-notes-menu"));
+                    }
+                    steps.push(Click(Button::Sign(sign)));
+                    steps.extend(drag(left, (0, y), (3, y)));
+                }
+                steps.push(Check("signs are not marks", |book| {
+                    let board = book.board();
+                    board.sign(0, 0) == Some(0)
+                        && board.moves() == 0
+                        && (0..10).all(|x| board.cell(x, 0) == Cell::Empty)
+                        && (0..10).all(|x| board.column_possible(x))
+                }));
+                steps.push(Picture("39-signs"));
+                steps.push(Click(Button::Pencil(0)));
+                steps.extend(drag(left, (5, 0), (6, 0)));
+                steps.push(Check("a drag is one move", |book| {
+                    book.board().moves() == 1
+                }));
+                for (button, name) in [(Button::Help, "44-help"), (Button::Details, "45-details")] {
+                    steps.push(Click(button));
+                    steps.push(Picture(name));
+                    steps.push(Click(Button::Close));
+                }
+                steps.push(Click(Button::Restart));
+                steps.push(Picture("40-reset"));
+                steps.push(Click(Button::ConfirmRestart));
+                steps.push(Check("the page is reset", |book| {
+                    !book.board().is_started()
+                }));
+                // Signs left on the page must not get in the way of solving it.
+                steps.push(Click(Button::Notes));
+                steps.push(Click(Button::Sign(1)));
+                steps.extend(drag(left, (0, 4), (9, 4)));
             }
             7 => {
                 steps.push(Click(Button::StartTracing));
@@ -278,7 +356,17 @@ fn script() -> Vec<Step> {
                 }
             }
             match (special, colour) {
-                (6, 1) => steps.push(Picture("08-three-colours")),
+                (6, 1) => {
+                    steps.push(Picture("08-three-colours"));
+                    for (name, width, height) in [
+                        ("41-signs-smallest", 640.0, 560.0),
+                        ("42-signs-portrait", 700.0, 1000.0),
+                    ] {
+                        steps.push(Resize(width, height));
+                        steps.push(Picture(name));
+                    }
+                    steps.push(Resize(1200.0, 800.0));
+                }
                 (8, 1) => {
                     steps.push(Picture("09-zoomed-in"));
                     for (name, width, height) in [
@@ -304,6 +392,26 @@ fn script() -> Vec<Step> {
             }
         }
         book.board_mut().end_stroke();
+        steps.push(Check("the end of the page is shown", |book| {
+            book.panel() == Some(Panel::Finished)
+        }));
+        match special {
+            1 => steps.push(Picture("56-finished")),
+            7 => steps.push(Picture("57-finished-hand")),
+            8 => steps.push(Picture("58-finished-era")),
+            104 => steps.push(Picture("59-finished-book")),
+            207 => {
+                steps.push(Picture("60-finished-scroll"));
+                steps.push(Resize(640.0, 560.0));
+                steps.push(Picture("61-finished-smallest"));
+                steps.push(Resize(1200.0, 800.0));
+            }
+            _ => {}
+        }
+        // Some pages go on from the window, and others from the page.
+        if special != 2 {
+            steps.push(Click(Button::Close));
+        }
         match special {
             102 => steps.push(Picture("23-pot")),
             103 => steps.push(Picture("24-house")),
@@ -315,14 +423,24 @@ fn script() -> Vec<Step> {
             205 => steps.push(Picture("34-eye")),
             206 => steps.push(Picture("35-scarab")),
             207 => steps.push(Picture("36-ibis")),
-            208 => steps.push(Picture("37-headcloth")),
+            208 => {
+                steps.push(Picture("37-headcloth"));
+                steps.push(Click(Button::Eras));
+                steps.push(Picture("47-second-book-solved"));
+                steps.push(Click(Button::Era(3)));
+                steps.push(Picture("48-coming-later"));
+            }
             7 => {
                 steps.push(Picture("13-hand"));
+                steps.push(Click(Button::Details));
+                steps.push(Picture("46-details-solved"));
+                steps.push(Click(Button::Close));
                 steps.push(Key(KeyCode::KeyR, "r"));
                 steps.push(Check("starting again asks first", |book| {
-                    book.is_solved() && book.asks_to_restart()
+                    book.is_solved() && book.panel() == Some(Panel::Restart)
                 }));
                 steps.push(Picture("17-start-again"));
+                steps.push(Click(Button::Close));
             }
             8 => {
                 steps.extend((0..12).map(|_| Click(Button::ZoomOut)));
@@ -332,6 +450,9 @@ fn script() -> Vec<Step> {
         }
         if page < book.page_count() {
             steps.push(Click(Button::NextPage));
+            if special == 7 {
+                steps.push(Midway("53-page-turns", 0.5));
+            }
         }
         book.next_page();
     }
@@ -344,14 +465,21 @@ fn play(
     mut script: ResMut<Script>,
     mut window: Single<(Entity, &mut Window)>,
     camera: Single<(&Camera, &GlobalTransform)>,
-    mut moved: MessageWriter<CursorMoved>,
+    mut moved: ResMut<Messages<CursorMoved>>,
     mut buttons: ResMut<ButtonInput<MouseButton>>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
-    mut typed: MessageWriter<KeyboardInput>,
+    mut typed: ResMut<Messages<KeyboardInput>>,
     book: Res<Book>,
     area: Res<Area>,
+    turn: Res<Turn>,
 ) {
-    keys.release_all();
+    // Real input can still reach the window, so throw it away before the game sees it.
+    keys.reset_all();
+    typed.clear();
+    moved.clear();
+    if let Some(position) = script.mouse {
+        window.1.set_cursor_position(Some(position));
+    }
     if script.wait > 0 {
         script.wait -= 1;
         return;
@@ -361,22 +489,30 @@ fn play(
         return;
     }
     let layout = Layout::new(&book, area.0);
+    let mut mouse = script.mouse;
     let mut move_mouse = |to: Vec2| {
         let position = camera
             .0
             .world_to_viewport(camera.1, to.extend(0.0))
             .expect("the point is on screen");
         // This sets the recorded position only; the real mouse does not move.
-        let scale = window.1.scale_factor();
-        window
-            .1
-            .set_physical_cursor_position(Some((position * scale).as_dvec2()));
+        window.1.set_cursor_position(Some(position));
+        mouse = Some(position);
         moved.write(CursorMoved {
             window: window.0,
             position,
             delta: None,
         });
     };
+    let turned = turn.progress().unwrap_or(1.0);
+    let waits = match script.steps.as_slice().first() {
+        Some(Step::Picture(_)) => turn.is_turning(),
+        Some(Step::Midway(_, moment)) => turned < *moment,
+        _ => false,
+    };
+    if script.next.is_empty() && waits {
+        return;
+    }
     let step = script.next.pop().or_else(|| script.steps.next());
     match step {
         Some(Step::Move(x, y)) => move_mouse(layout.centre(x, y)),
@@ -445,10 +581,17 @@ fn play(
             });
         }
         Some(Step::Check(what, passes)) => {
-            assert!(passes(&book), "failed: {what}");
+            assert!(
+                passes(&book),
+                "failed: {what} on page {} of {}, {:?}: {:#?}",
+                book.page_number(),
+                book.era().name,
+                book.mark(),
+                book.board().save()
+            );
             println!("ok: {what}");
         }
-        Some(Step::Picture(name)) => {
+        Some(Step::Picture(name) | Step::Midway(name, _)) => {
             let path = script.folder.join(name).with_extension("png");
             commands
                 .spawn(Screenshot::primary_window())
@@ -463,8 +606,9 @@ fn play(
                         }
                     },
                 );
-            script.wait = 6;
+            script.wait = if turn.is_turning() { 0 } else { 6 };
         }
         None => {}
     }
+    script.mouse = mouse;
 }

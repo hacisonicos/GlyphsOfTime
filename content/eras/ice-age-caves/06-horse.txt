@@ -1,5 +1,7 @@
 name: Horse
 note: Cave painters used charcoal with red and yellow earth.
+step: sign | Notes help you think. Open the notes menu, or press 5, then put an O on a tile that might be filled. The game never checks notes.
+step: finish | Use O, ?, A and B any way you like. Pick a colour to go on drawing.
 colour: # charcoal 2b2622
 colour: r red-ochre a63a22
 colour: y yellow-ochre 8f5f0f

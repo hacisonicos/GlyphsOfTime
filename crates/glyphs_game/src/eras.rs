@@ -1,10 +1,11 @@
-//! The history tree: which eras there are, what leads to them, and their pages.
+//! The eras: what leads to them, and their pages.
 
-/// One era of the tree.
+/// One era, which is a chapter of a book.
 pub struct Era {
     pub id: &'static str,
     pub name: &'static str,
-    pub age: &'static str,
+    /// The id of the book it is a chapter of.
+    pub book: &'static str,
     /// What the era is about, in a sentence.
     pub about: &'static str,
     /// The eras that lead here. Finishing enough of any one of them opens this era.
@@ -20,7 +21,7 @@ pub const ERAS: &[Era] = &[
     Era {
         id: "ice-age-caves",
         name: "Ice Age caves",
-        age: "Prehistoric",
+        book: "prehistory",
         about: "Charcoal and ochre on rock. Learn to read the clues.",
         after: &[],
         pages: &[
@@ -61,7 +62,7 @@ pub const ERAS: &[Era] = &[
     Era {
         id: "first-farmers",
         name: "First farmers",
-        age: "Prehistoric",
+        book: "prehistory",
         about: "Grain, clay and great stones. Some cells are already found for you.",
         after: &["ice-age-caves"],
         pages: &[
@@ -86,7 +87,7 @@ pub const ERAS: &[Era] = &[
     Era {
         id: "ancient-egypt",
         name: "Ancient Egypt",
-        age: "Ancient",
+        book: "ancient-world",
         about: "Hieroglyphs on papyrus. Some are symmetrical, and a fold shows you where.",
         after: &["first-farmers"],
         pages: &[
@@ -127,7 +128,7 @@ pub const ERAS: &[Era] = &[
     Era {
         id: "shang-china",
         name: "Shang China",
-        age: "Ancient",
+        book: "ancient-world",
         about: "Early characters on oracle bone.",
         after: &["first-farmers"],
         pages: &[],
@@ -148,22 +149,12 @@ impl Era {
     }
 }
 
-/// How many steps each era is from the start of the tree.
-pub fn depths() -> Vec<usize> {
-    let mut depths: Vec<usize> = Vec::new();
-    for era in ERAS {
-        let depth = era.parents().map(|parent| depths[parent] + 1).max();
-        depths.push(depth.unwrap_or(0));
-    }
-    depths
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_tree_is_connected_and_its_names_are_unique() {
+    fn the_eras_are_connected_and_its_names_are_unique() {
         for (i, era) in ERAS.iter().enumerate() {
             assert_eq!(era.parents().count(), era.after.len(), "{}", era.id);
             assert!(era.parents().all(|parent| parent < i), "{}", era.id);
@@ -178,7 +169,6 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), count);
-        assert_eq!(depths(), [0, 1, 2, 2]);
     }
 
     #[test]

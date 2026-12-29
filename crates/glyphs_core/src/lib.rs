@@ -8,7 +8,7 @@ mod line;
 mod puzzle;
 mod solver;
 
-pub use board::{Board, Mark, SavedBoard, Seen};
+pub use board::{Board, Mark, SIGNS, SavedBoard, Seen, Sign};
 pub use lesson::{Goal, Line, Step, Want};
 pub use line::{
     Block, Cell, Colour, blocks, finished_blocks, is_mirrored, line_possible, line_satisfied,

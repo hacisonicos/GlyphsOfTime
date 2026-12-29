@@ -12,8 +12,9 @@ use bevy::{
 use glyphs_core::{Goal, Mark, Step};
 
 use crate::{
-    Area, Book, Pointer,
-    layout::{Button, Layout, era_towards, zoom_to},
+    Area, Book, Hover, Pointer, Turn,
+    book::{Panel, Screen},
+    layout::{Button, Layout, chapter_beside, volume_towards, zoom_to},
 };
 
 /// By place, because some keyboards need Shift to type digits.
@@ -22,6 +23,13 @@ const PENCIL_KEYS: [KeyCode; glyphs_core::MAX_COLOURS] = [
     KeyCode::Digit2,
     KeyCode::Digit3,
     KeyCode::Digit4,
+];
+/// The signs follow the colours, so that a number always means the same thing.
+const SIGN_KEYS: [KeyCode; glyphs_core::SIGNS.len()] = [
+    KeyCode::Digit5,
+    KeyCode::Digit6,
+    KeyCode::Digit7,
+    KeyCode::Digit8,
 ];
 const ZOOM_STEP: f32 = 1.25;
 
@@ -36,7 +44,32 @@ pub enum Hand {
 }
 
 fn press_button(book: &mut Book, area: Vec2, button: Button) {
+    if !book.can_press(button) {
+        return;
+    }
+    let (notes, tip) = (!book.notes_open(), book.open_tip().is_none());
+    // Doing anything closes what lies over the page.
+    book.close_popups();
     match button {
+        Button::Notes => book.show_notes(notes),
+        Button::Tip if book.is_solved() => book.show_panel(Some(Panel::Finished)),
+        Button::Tip => book.show_tip(tip),
+        Button::Restart => book.show_panel(Some(Panel::Restart)),
+        Button::Settings => book.show_panel(Some(Panel::Settings)),
+        Button::Help => book.show_panel(Some(Panel::Help)),
+        Button::Details => book.show_panel(Some(Panel::Details)),
+        Button::Close => book.show_panel(None),
+        Button::ConfirmRestart => book.start_again(),
+        Button::Undo => {
+            book.board_mut().undo();
+        }
+        Button::Redo => {
+            book.board_mut().redo();
+        }
+        Button::ClearSigns => book.board_mut().clear_signs(),
+        Button::Progress => book.toggle_progress(),
+        Button::Turning => book.toggle_turning(),
+        Button::Sign(sign) => book.pick_sign(sign),
         Button::Pencil(colour) => book.pick_pencil(colour),
         Button::PreviousPage => book.previous_page(),
         Button::NextPage => book.next_page(),
@@ -53,14 +86,16 @@ fn press_button(book: &mut Book, area: Vec2, button: Button) {
         Button::StartTracing => book.board_mut().start_tracing(),
         Button::KeepTracing => book.board_mut().keep_tracing(),
         Button::DiscardTracing => book.board_mut().discard_tracing(),
-        Button::Settings => book.settings_open = !book.settings_open,
         Button::AutoCross => book.toggle_auto_cross(),
         Button::ObviousLines => book.change_obvious_lines(),
-        Button::Eras if book.tree_open() => book.leave_tree(),
-        Button::Eras => book.show_tree(),
-        Button::Era(era) => {
-            book.choose_era(era);
-            book.enter_era(era);
+        Button::Eras => book.go_back(),
+        Button::Volume(volume) => book.open_volume(volume),
+        Button::Era(era) => book.choose_era(era),
+        Button::Page(page) => book.open_page(page),
+        Button::Play => {
+            if let Some(page) = book.chosen_page() {
+                book.open_page(page);
+            }
         }
     }
 }
@@ -106,6 +141,8 @@ pub fn mouse(
     mut hand: ResMut<Hand>,
     mut book: ResMut<Book>,
     mut pointer: ResMut<Pointer>,
+    mut hover: ResMut<Hover>,
+    turn: Res<Turn>,
 ) {
     let last_move = moved.read().last().map(|event| event.position);
     if matches!(*hand, Hand::Key(_)) {
@@ -121,29 +158,62 @@ pub fn mouse(
     let position = last_move.or_else(|| window.cursor_position());
     let point = position.and_then(|position| page_point(*camera, position));
 
+    let button = point.and_then(|point| layout.button_at(point));
+    hover.set_if_neq(Hover(button.filter(|_| *hand == Hand::Free)));
+
     if left
         && *hand == Hand::Free
         && let Some(point) = point
     {
-        if let Some(button) = layout.button_at(point) {
+        if let Some(button) = button {
             press_button(&mut book, area.0, button);
             pointer.set_if_neq(Pointer(None));
+            let now = Layout::new(&book, area.0).button_at(point);
+            hover.set_if_neq(Hover(now.filter(|now| *now == button)));
             return;
         }
-        let on_page = !book.settings_open && !book.tree_open();
-        if on_page && layout.minimap_cell(point).is_some() {
+        // A click next to a panel or the menu only closes it.
+        if layout.panel.is_some_and(|panel| !panel.contains(point)) {
+            book.show_panel(None);
+            return;
+        }
+        if book.notes_open() {
+            book.close_popups();
+            return;
+        }
+    }
+    if book.panel().is_some() || book.notes_open() {
+        return;
+    }
+    if (left || right)
+        && *hand == Hand::Free
+        && let Some(point) = point
+    {
+        // A tip is never in the way: the click also does its normal job, except on the tip.
+        if book.has_passing_tip() {
+            book.close_popups();
+        }
+        if layout
+            .tip
+            .as_ref()
+            .is_some_and(|tip| tip.rect.contains(point))
+        {
+            return;
+        }
+        if left && !book.in_library() && layout.minimap_cell(point).is_some() {
             *hand = Hand::Minimap;
         }
     }
-    if book.settings_open {
-        return;
-    }
-    if book.tree_open() {
-        // Pointing at an era is enough to read about it.
-        if let Some(Button::Era(era)) = point.and_then(|point| layout.button_at(point))
-            && era != book.chosen_era()
-        {
-            book.choose_era(era);
+    if book.in_library() {
+        // Pointing at a book or a page is enough to read about it, once it can be seen.
+        match button.filter(|_| !turn.is_turning()) {
+            Some(Button::Volume(volume)) if volume != book.chosen_volume() => {
+                book.choose_volume(volume);
+            }
+            Some(Button::Page(page)) if book.chosen_page().is_some_and(|now| now != page) => {
+                book.choose_page(page);
+            }
+            _ => {}
         }
         return;
     }
@@ -160,11 +230,7 @@ pub fn mouse(
     if *hand == Hand::Free {
         let cell = point.and_then(|point| layout.cell_at(point));
         pointer.set_if_neq(Pointer(cell));
-        let mark = if left {
-            Mark::Fill(book.pencil())
-        } else {
-            Mark::Cross
-        };
+        let mark = if left { book.mark() } else { Mark::Cross };
         if let (true, Some((x, y)), false) = (left || right, cell, book.is_solved()) {
             book.board_mut().begin_stroke(x, y, mark);
             *hand = Hand::Mouse;
@@ -217,7 +283,7 @@ pub fn scroll(
             MouseScrollUnit::Pixel => slide += Vec2::new(event.x, event.y),
         }
     }
-    let busy = book.settings_open || book.tree_open() || book.board().is_drawing();
+    let busy = book.panel().is_some() || book.in_library() || book.board().is_drawing();
     if (zoom == 1.0 && slide == Vec2::ZERO) || busy {
         return;
     }
@@ -272,8 +338,12 @@ fn printed(event: &KeyboardInput) -> Option<char> {
     }
     Some(match event.key_code {
         KeyCode::KeyB => 'b',
+        KeyCode::KeyC => 'c',
+        KeyCode::KeyD => 'd',
         KeyCode::KeyE => 'e',
         KeyCode::KeyF => 'f',
+        KeyCode::KeyG => 'g',
+        KeyCode::KeyH => 'h',
         KeyCode::KeyN => 'n',
         KeyCode::KeyO => 'o',
         KeyCode::KeyR => 'r',
@@ -294,6 +364,7 @@ pub fn keyboard(
     mut book: ResMut<Book>,
     mut pointer: ResMut<Pointer>,
 ) {
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     // Holding an arrow key down repeats it.
     let mut arrows = (0, 0);
     // The letters pressed just now, and which keys they are on.
@@ -304,6 +375,9 @@ pub fn keyboard(
             KeyCode::ArrowRight => arrows.0 += 1,
             KeyCode::ArrowUp => arrows.1 -= 1,
             KeyCode::ArrowDown => arrows.1 += 1,
+            // Some keyboards have + or - on a number key, which still picks a colour or a note.
+            // With Shift it types a sign on other keyboards, and that zooms.
+            key if !shift && (PENCIL_KEYS.contains(&key) || SIGN_KEYS.contains(&key)) => {}
             _ if !event.repeat => {
                 letters.extend(printed(event).map(|letter| (letter, event.key_code)));
             }
@@ -315,26 +389,60 @@ pub fn keyboard(
     if matches!(*hand, Hand::Mouse | Hand::Minimap) {
         return;
     }
-    if book.settings_open {
-        if pressed('s') || keys.just_pressed(KeyCode::Escape) {
-            book.settings_open = false;
-        } else if keys.just_pressed(KeyCode::Digit1) {
-            book.toggle_auto_cross();
-        } else if keys.just_pressed(KeyCode::Digit2) {
-            book.change_obvious_lines();
-        }
+    if let Some(panel) = book.panel() {
+        let again = match panel {
+            Panel::Settings => pressed('s'),
+            Panel::Help => pressed('h'),
+            Panel::Details => pressed('d'),
+            Panel::Restart => false,
+            Panel::Finished => pressed('g'),
+        };
+        let digit = |key| panel == Panel::Settings && keys.just_pressed(key);
+        let button = if again || keys.just_pressed(KeyCode::Escape) {
+            Button::Close
+        } else if panel == Panel::Restart && pressed('r') {
+            // Undo cannot bring the marks back, so one key is not enough.
+            Button::ConfirmRestart
+        } else if panel == Panel::Finished
+            && (pressed('n') || keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]))
+        {
+            book.way_on()
+        } else if panel == Panel::Finished && pressed('e') {
+            Button::Eras
+        } else if digit(KeyCode::Digit1) {
+            Button::AutoCross
+        } else if digit(KeyCode::Digit2) {
+            Button::ObviousLines
+        } else if digit(KeyCode::Digit3) {
+            Button::Progress
+        } else if digit(KeyCode::Digit4) {
+            Button::Turning
+        } else {
+            return;
+        };
+        press_button(&mut book, area.0, button);
         return;
     }
 
-    if book.tree_open() {
-        if arrows != (0, 0) {
-            let layout = Layout::new(&book, area.0);
+    if book.in_library() {
+        let on_shelf = book.screen() == Screen::Shelf;
+        if arrows != (0, 0) && on_shelf {
             let direction = Vec2::new(arrows.0 as f32, -arrows.1 as f32);
-            let era = era_towards(&layout, book.chosen_era(), direction);
+            let page = Layout::new(&book, area.0).page;
+            let volume = volume_towards(&book, page, direction);
+            book.choose_volume(volume);
+        } else if arrows.1 != 0 {
+            let era = chapter_beside(&book, arrows.1);
             book.choose_era(era);
+        } else if let (true, Some(page)) = (arrows.0 != 0, book.chosen_page()) {
+            book.choose_page(page.saturating_add_signed(arrows.0));
         }
         let button = if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) {
-            Button::Era(book.chosen_era())
+            if on_shelf {
+                Button::Volume(book.chosen_volume())
+            } else {
+                Button::Play
+            }
         } else if pressed('e') || keys.just_pressed(KeyCode::Escape) {
             Button::Eras
         } else if pressed('s') {
@@ -367,7 +475,22 @@ pub fn keyboard(
     }
 
     if *hand == Hand::Free {
-        let button = if pressed('n') {
+        let solved = book.is_solved();
+        if keys.just_pressed(KeyCode::Escape) && (book.notes_open() || book.has_passing_tip()) {
+            book.close_popups();
+            return;
+        }
+        let button = if pressed('g') {
+            Some(Button::Tip)
+        } else if pressed('r') {
+            Some(Button::Restart)
+        } else if (pressed('y') || pressed('z') && shift) && !solved {
+            Some(Button::Redo)
+        } else if pressed('z') && !solved {
+            Some(Button::Undo)
+        } else if pressed('c') && !solved {
+            Some(Button::ClearSigns)
+        } else if pressed('n') {
             Some(Button::NextPage)
         } else if pressed('b') {
             Some(Button::PreviousPage)
@@ -375,13 +498,17 @@ pub fn keyboard(
             Some(Button::Eras)
         } else if pressed('s') {
             Some(Button::Settings)
+        } else if pressed('h') {
+            Some(Button::Help)
+        } else if pressed('d') {
+            Some(Button::Details)
         } else if pressed('+') || pressed('=') || keys.just_pressed(KeyCode::NumpadAdd) {
             Some(Button::ZoomIn)
         } else if pressed('-') || pressed('_') || keys.just_pressed(KeyCode::NumpadSubtract) {
             Some(Button::ZoomOut)
-        } else if pressed('o') && book.offers_obvious_lines() {
+        } else if pressed('o') {
             Some(Button::FillObvious)
-        } else if pressed('t') && book.offers_tracing() {
+        } else if pressed('t') {
             Some(Button::StartTracing)
         } else if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter])
             && book.board().is_tracing()
@@ -402,30 +529,21 @@ pub fn keyboard(
             }
             return;
         }
-        if book.is_solved() {
-            if pressed('r') && book.asks_to_restart() {
-                book.start_again();
-            } else if pressed('r') {
-                // Undo cannot bring the picture back, so one key is not enough.
-                book.ask_to_restart(true);
-            } else if keys.just_pressed(KeyCode::Escape) && book.asks_to_restart() {
-                book.ask_to_restart(false);
-            }
+        if solved {
             return;
         }
         for (colour, key) in (0..).zip(PENCIL_KEYS) {
             if keys.just_pressed(key) {
-                book.pick_pencil(colour);
+                press_button(&mut book, area.0, Button::Pencil(colour));
             }
         }
-        let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-        if pressed('y') || pressed('z') && shift {
-            book.board_mut().redo();
-        } else if pressed('z') {
-            book.board_mut().undo();
+        for (sign, key) in (0..).zip(SIGN_KEYS) {
+            if keys.just_pressed(key) {
+                press_button(&mut book, area.0, Button::Sign(sign));
+            }
         }
 
-        let marks = [('f', Mark::Fill(book.pencil())), ('x', Mark::Cross)];
+        let marks = [('f', book.mark()), ('x', Mark::Cross)];
         if let Some((x, y)) = pointer.0
             && let Some((key, mark)) = marks
                 .into_iter()
@@ -433,6 +551,7 @@ pub fn keyboard(
         {
             let layout = Layout::new(&book, area.0);
             if layout.shows((x, y)) {
+                book.close_popups();
                 book.board_mut().begin_stroke(x, y, mark);
                 *hand = Hand::Key(key);
             } else {
@@ -481,7 +600,9 @@ mod tests {
         app.insert_resource(book)
             .insert_resource(Area(AREA))
             .init_resource::<Pointer>()
+            .init_resource::<Hover>()
             .init_resource::<Hand>()
+            .init_resource::<Turn>()
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<ButtonInput<MouseButton>>()
             .add_message::<KeyboardInput>()
@@ -613,6 +734,21 @@ mod tests {
         }
     }
 
+    fn asks(app: &App) -> bool {
+        book(app).panel() == Some(Panel::Restart)
+    }
+
+    fn click(app: &mut App, at: Vec2) {
+        move_mouse(app, at);
+        mouse_button(app, ButtonInput::press);
+        mouse_button(app, ButtonInput::release);
+    }
+
+    fn click_button(app: &mut App, button: Button) {
+        let at = layout(app).button(button).unwrap().center();
+        click(app, at);
+    }
+
     fn book(app: &App) -> &Book {
         app.world().resource::<Book>()
     }
@@ -630,10 +766,190 @@ mod tests {
         press(&mut app, &[KeyF, KeyZ]);
         assert!(book(&app).is_solved());
         press(&mut app, &[KeyR, Escape, KeyR]);
-        assert!(book(&app).is_solved() && book(&app).asks_to_restart());
+        assert!(book(&app).is_solved() && asks(&app));
         press(&mut app, &[KeyR]);
-        assert!(!book(&app).asks_to_restart());
+        assert!(!asks(&app));
         assert_eq!(book(&app).board().cell(0, 0), Cell::Empty);
+    }
+
+    #[test]
+    fn signs_are_drawn_like_marks_and_cleared_together() {
+        use KeyCode::*;
+        let mut app = app(&["name: T\n\n####\n#..#\n"]);
+        press(&mut app, &[ArrowDown, Digit6]);
+        down(&mut app, KeyF);
+        press(&mut app, &[ArrowRight, ArrowRight]);
+        up(&mut app, KeyF);
+        let board = book(&app).board();
+        assert!((0..3).all(|x| board.sign(x, 0) == Some(1)));
+        assert_eq!((board.moves(), board.cell(0, 0)), (0, Cell::Empty));
+
+        // The mouse draws with the same tool, and X still crosses out.
+        let layout = layout(&app);
+        click_button(&mut app, Button::Notes);
+        assert!(book(&app).notes_open());
+        // A click beside the menu closes it and marks nothing.
+        click(&mut app, layout.centre(0, 1));
+        assert!(!book(&app).notes_open() && book(&app).board().sign(0, 1).is_none());
+        click_button(&mut app, Button::Notes);
+        click_button(&mut app, Button::Sign(2));
+        assert!(!book(&app).notes_open());
+        assert_eq!(app.world().resource::<Hover>().0, None, "the menu is gone");
+        click(&mut app, layout.centre(0, 1));
+        assert_eq!(book(&app).board().sign(0, 1), Some(2));
+        press(&mut app, &[KeyX]);
+        assert_eq!(book(&app).board().cell(0, 1), Cell::Crossed);
+
+        press(&mut app, &[KeyC]);
+        assert!(!book(&app).board().has_signs());
+        press(&mut app, &[KeyZ, Digit1, KeyX, KeyF]);
+        assert!(book(&app).board().has_signs());
+        assert_eq!(book(&app).board().cell(0, 1), Cell::Filled(0));
+    }
+
+    #[test]
+    fn a_page_can_be_reset_at_any_time_but_only_on_purpose() {
+        use KeyCode::*;
+        let mut app = app(&["name: T\n\n##\n#.\n"]);
+        press(&mut app, &[KeyR]);
+        assert!(!asks(&app), "there is nothing to reset");
+        press(&mut app, &[ArrowDown, KeyF, KeyR]);
+        assert!(asks(&app));
+        // The page waits for an answer.
+        press(&mut app, &[ArrowRight, KeyF, KeyN]);
+        assert!(asks(&app));
+        press(&mut app, &[Escape]);
+        assert!(!asks(&app));
+        press(&mut app, &[KeyR]);
+        assert_eq!(book(&app).board().cell(0, 0), Cell::Filled(0));
+        click_button(&mut app, Button::Close);
+        assert!(!asks(&app));
+        click_button(&mut app, Button::Restart);
+        // So does a click beside the question.
+        let page = layout(&app).page;
+        click(&mut app, page / 2.0 - 5.0);
+        assert!(!asks(&app));
+        click_button(&mut app, Button::Restart);
+        click_button(&mut app, Button::ConfirmRestart);
+        assert_eq!(book(&app).board().cell(0, 0), Cell::Empty);
+        assert_eq!(book(&app).board().moves(), 0);
+
+        // On tracing paper, Escape first answers the question.
+        press(&mut app, &[ArrowDown, KeyT, KeyF, KeyR, Escape]);
+        assert!(book(&app).board().is_tracing());
+        press(&mut app, &[Escape]);
+        assert!(!book(&app).board().is_tracing());
+    }
+
+    #[test]
+    fn a_tip_goes_away_when_the_player_goes_on() {
+        use KeyCode::*;
+        let mut app = app(&["name: T\n\n##\n#.\n"]);
+        press(&mut app, &[KeyG]);
+        assert_eq!(book(&app).open_tip(), None, "there is nothing to say");
+        // Escape first closes the tip, and only then takes the tracing paper away.
+        press(&mut app, &[ArrowDown, KeyT, KeyG]);
+        assert!(book(&app).open_tip().unwrap().contains("tracing paper"));
+        press(&mut app, &[Escape]);
+        assert!(book(&app).open_tip().is_none() && book(&app).board().is_tracing());
+
+        // A click on the tip only closes it. Any other click also does its normal job.
+        click_button(&mut app, Button::Tip);
+        let tip = layout(&app).tip.unwrap().rect;
+        click(&mut app, tip.center());
+        assert_eq!(book(&app).open_tip(), None);
+        assert_eq!(book(&app).board().moves(), 0);
+        press(&mut app, &[KeyG]);
+        let layout = layout(&app);
+        let cell = layout.centre(0, 1);
+        assert!(!layout.tip.unwrap().rect.contains(cell));
+        click(&mut app, cell);
+        assert_eq!(book(&app).open_tip(), None);
+        assert_eq!(book(&app).board().cell(0, 1), Cell::Filled(0));
+    }
+
+    #[test]
+    fn a_window_opens_when_the_page_is_solved() {
+        use KeyCode::*;
+        let text = "name: T\nnote: A story.\n\n##\n#.\n";
+        let mut app = app(&[text, text]);
+        let finished = |app: &App| book(app).panel() == Some(Panel::Finished);
+        let page = layout(&app);
+        // The last tile is filled while the mouse button is still down.
+        press(&mut app, &[ArrowDown, KeyF]);
+        click(&mut app, page.centre(0, 1));
+        move_mouse(&mut app, page.centre(1, 0));
+        mouse_button(&mut app, ButtonInput::press);
+        assert!(!finished(&app), "the player can still drag on");
+        mouse_button(&mut app, ButtonInput::release);
+        assert!(finished(&app) && book(&app).story() == "A story.");
+
+        // It stays closed until the player asks for it.
+        press(&mut app, &[Escape]);
+        app.update();
+        assert!(!finished(&app));
+        click_button(&mut app, Button::Tip);
+        assert!(finished(&app));
+        press(&mut app, &[KeyG]);
+        assert!(!finished(&app));
+        press(&mut app, &[KeyG, KeyN]);
+        assert_eq!((book(&app).page_number(), book(&app).panel()), (2, None));
+        // The last page leads back to the book.
+        press(
+            &mut app,
+            &[
+                ArrowDown, KeyF, ArrowRight, KeyF, ArrowLeft, ArrowDown, KeyF,
+            ],
+        );
+        assert!(finished(&app));
+        press(&mut app, &[Enter]);
+        assert!(book(&app).in_library() && book(&app).panel().is_none());
+    }
+
+    #[test]
+    fn a_lesson_stays_in_view_until_the_player_hides_it() {
+        use KeyCode::*;
+        let mut app = with_book(Book::ice_age_caves());
+        let first = book(&app).open_tip().unwrap();
+        press(&mut app, &[ArrowDown, KeyF, KeyZ, Escape]);
+        assert_eq!(book(&app).open_tip().unwrap(), first);
+        press(&mut app, &[KeyG]);
+        assert_eq!(book(&app).open_tip(), None);
+        // The next step shows itself.
+        let layout = layout(&app);
+        move_mouse(&mut app, layout.centre(0, 2));
+        mouse_button(&mut app, ButtonInput::press);
+        move_mouse(&mut app, layout.centre(4, 2));
+        mouse_button(&mut app, ButtonInput::release);
+        let second = book(&app).open_tip().unwrap();
+        assert_ne!(second, first);
+        // Hiding it does not move the puzzle.
+        let before = self::layout(&app).puzzle_area;
+        press(&mut app, &[KeyG]);
+        assert_eq!(self::layout(&app).puzzle_area, before);
+    }
+
+    #[test]
+    fn help_and_details_open_and_close() {
+        use KeyCode::*;
+        let mut app = app(&["name: T\n\n##\n#.\n"]);
+        for (key, button, panel) in [
+            (KeyH, Button::Help, Panel::Help),
+            (KeyD, Button::Details, Panel::Details),
+            (KeyS, Button::Settings, Panel::Settings),
+        ] {
+            for close in [key, Escape] {
+                press(&mut app, &[key]);
+                assert_eq!(book(&app).panel(), Some(panel));
+                press(&mut app, &[close]);
+                assert_eq!(book(&app).panel(), None);
+            }
+            click_button(&mut app, button);
+            assert_eq!(book(&app).panel(), Some(panel));
+            click_button(&mut app, Button::Close);
+            assert_eq!(book(&app).panel(), None);
+        }
+        assert_eq!(book(&app).board().moves(), 0);
     }
 
     #[test]
@@ -700,21 +1016,30 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_works_with_the_keyboard() {
+    fn the_shelf_works_with_the_keyboard() {
         use KeyCode::*;
         let mut app = with_book(Book::history());
-        // Keys for the page do nothing here, and locked eras do not open.
+        // Keys for the page do nothing here, and locked books do not open.
         press(&mut app, &[KeyF, KeyN, KeyE, ArrowRight, Enter]);
-        assert!(book(&app).tree_open());
-        assert_eq!(book(&app).chosen_era(), 1);
+        assert_eq!(book(&app).screen(), Screen::Shelf);
+        assert_eq!(book(&app).chosen_volume(), 1);
         press(&mut app, &[ArrowLeft, Enter]);
-        assert!(!book(&app).tree_open());
-        press(&mut app, &[KeyN, KeyE]);
-        assert!(book(&app).tree_open());
+        assert_eq!(book(&app).screen(), Screen::Chapters);
+        // A locked chapter can be read about but not played.
+        press(&mut app, &[ArrowDown, ArrowDown, Enter]);
+        assert_eq!(book(&app).screen(), Screen::Chapters);
+        assert_eq!(book(&app).chosen_era(), 1);
+        press(&mut app, &[ArrowUp, ArrowRight, ArrowRight, Enter]);
+        assert_eq!(
+            (book(&app).screen(), book(&app).page_number()),
+            (Screen::Page, 3)
+        );
+        press(&mut app, &[KeyE, KeyE]);
+        assert_eq!(book(&app).screen(), Screen::Shelf);
         press(&mut app, &[KeyE]);
         assert_eq!(
-            (book(&app).tree_open(), book(&app).page_number()),
-            (false, 2)
+            (book(&app).screen(), book(&app).page_number()),
+            (Screen::Page, 3)
         );
     }
 
@@ -836,9 +1161,13 @@ mod tests {
 
         // Turkish keyboards have - where US ones have =.
         let mut app = last_page();
+        press(&mut app, &[NumpadAdd]);
         let before = layout(&app).zoom;
         press_as(&mut app, Equal, "-");
         assert!(layout(&app).zoom < before);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(ShiftLeft);
         press_as(&mut app, Digit4, "+");
         assert!((layout(&app).zoom - before).abs() < 0.01);
         assert_eq!(book(&app).pencil(), 0);
@@ -867,6 +1196,13 @@ mod tests {
         // French keyboards type an accented letter here.
         press_as(&mut app, KeyCode::Digit2, "\u{e9}");
         assert_eq!(book(&app).pencil(), 1);
+        // They have - on 6, and Czech ones have + on 1.
+        let before = layout(&app).zoom;
+        press_as(&mut app, KeyCode::Digit6, "-");
+        assert_eq!(book(&app).picked_sign(), Some(1));
+        press_as(&mut app, KeyCode::Digit1, "+");
+        assert_eq!((book(&app).picked_sign(), book(&app).pencil()), (None, 0));
+        assert_eq!(layout(&app).zoom, before);
     }
 
     #[cfg(debug_assertions)]

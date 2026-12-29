@@ -3,12 +3,14 @@
 use bevy::{input::keyboard::KeyboardInput, prelude::*};
 use glyphs_core::{Cell, Mark, solve_by_lines};
 
-use super::{Board, Book, View};
-use crate::{Pointer, eras::ERAS, input::Hand};
+use super::{Board, Book, Screen, View};
+use crate::{Pointer, eras::ERAS, input::Hand, shelf::VOLUMES};
 
 pub const HELP: &str = "Ctrl+Shift+1 solve, 2 nearly solve, 3 open all eras, 4 clear";
 
-/// Control and Shift with a number, because some keyboards need Shift to type digits or `+`. On the tree, solving and clearing apply to the whole chosen era.
+/// Control and Shift with a number, because some keyboards need Shift to type digits or `+`. Among
+/// the chapters, solving and clearing apply to the whole chosen era, and on the shelf to the whole
+/// chosen book.
 pub fn cheat(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut typed: ResMut<Messages<KeyboardInput>>,
@@ -18,7 +20,7 @@ pub fn cheat(
 ) {
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let control = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
-    if !shift || !control || *hand != Hand::Free || book.settings_open {
+    if !shift || !control || *hand != Hand::Free || book.panel.is_some() {
         return;
     }
     let cheats = [
@@ -33,22 +35,22 @@ pub fn cheat(
     };
     // The same goes for what the key types, such as a `+` that would zoom.
     typed.clear();
-    let pages: Vec<usize> = if book.tree_open {
-        let chosen = book.chosen;
-        (0..book.pages.len())
-            .filter(|&page| book.pages[page].era == chosen)
-            .collect()
-    } else {
-        vec![book.open]
+    let pages: Vec<usize> = match book.screen {
+        Screen::Page => vec![book.open],
+        Screen::Chapters => book.pages_of(book.chosen).collect(),
+        Screen::Shelf => {
+            let chapters = VOLUMES[book.volume].chapters();
+            chapters.flat_map(|era| book.pages_of(era)).collect()
+        }
     };
     let open = book.open;
     match key {
         KeyCode::Digit1 => pages.into_iter().for_each(|page| book.solve(page, false)),
-        KeyCode::Digit2 if !book.tree_open => book.solve(open, true),
+        KeyCode::Digit2 if !book.in_library() => book.solve(open, true),
         KeyCode::Digit3 => book.all_open = !book.all_open,
         KeyCode::Digit4 => {
             pages.into_iter().for_each(|page| book.clear(page));
-            if !book.tree_open {
+            if !book.in_library() {
                 book.open_page(open);
             }
             pointer.0 = None;
@@ -89,7 +91,7 @@ impl Book {
         }
         board.end_stroke();
         state.opened = true;
-        self.asks_to_restart = false;
+        self.show_panel(None);
     }
 
     /// Makes a page as new, and forgets that it was ever solved and which eras it helped to open.
@@ -99,6 +101,8 @@ impl Book {
         state.board.auto_cross = self.auto_cross;
         state.view = View::default();
         state.pencil = 0;
+        state.sign = None;
+        state.time = std::time::Duration::ZERO;
         state.opened = false;
         state.solved_before = false;
         let era = state.era;
@@ -138,11 +142,12 @@ mod tests {
     }
 
     #[test]
-    fn an_era_can_be_solved_and_cleared_from_the_tree() {
+    fn an_era_can_be_solved_and_cleared_from_its_book() {
         let mut app = app();
+        book(&mut app).open_volume(0);
         press(&mut app, KeyCode::Digit1);
         assert_eq!(book(&mut app).solved_pages(0), [true; 8]);
-        assert!(book(&mut app).tree_open() && book(&mut app).is_unlocked(1));
+        assert!(book(&mut app).in_library() && book(&mut app).is_unlocked(1));
         // Clearing also closes an era that the saved game remembers as open.
         let saved = book(&mut app).save();
         book(&mut app).load(&saved).unwrap();
@@ -155,6 +160,12 @@ mod tests {
         assert_eq!(book(&mut app).era().name, "First farmers");
         press(&mut app, KeyCode::Digit3);
         assert!(!book(&mut app).is_unlocked(1));
+
+        // On the shelf, the whole book is solved.
+        book(&mut app).show_shelf();
+        press(&mut app, KeyCode::Digit1);
+        assert_eq!(book(&mut app).volume_progress(0), (12, 12));
+        assert!(book(&mut app).is_volume_open(1));
     }
 
     #[test]
@@ -182,13 +193,15 @@ mod tests {
     }
 
     #[test]
-    fn a_nearly_solved_page_no_longer_asks_to_be_erased() {
+    fn cheats_wait_while_a_panel_is_open() {
         let mut app = app();
         book(&mut app).enter_era(0);
-        press(&mut app, KeyCode::Digit1);
-        book(&mut app).ask_to_restart(true);
-        press(&mut app, KeyCode::Digit2);
+        book(&mut app).show_panel(Some(crate::book::Panel::Restart));
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        for key in [KeyCode::ControlLeft, KeyCode::ShiftLeft, KeyCode::Digit1] {
+            keys.press(key);
+        }
+        app.update();
         assert!(!book(&mut app).is_solved());
-        assert!(!book(&mut app).asks_to_restart());
     }
 }

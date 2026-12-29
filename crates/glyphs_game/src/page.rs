@@ -1,23 +1,25 @@
 //! Draws the open page of the puzzle book.
 
 use bevy::{prelude::*, sprite::Anchor, text::TextBounds};
-use glyphs_core::{Block, Cell, Colour, Goal, Line, Want};
+use glyphs_core::{Block, Cell, Colour, Goal, Line, SIGNS, Sign, Want};
 
 use crate::{
-    Area, Book, Pointer,
-    book::ObviousLines,
-    eras::ERAS,
-    layout::{Button, Layout, PENCIL_SIZE, TREE_FOOTER},
+    Area, Book, Hover, Pointer,
+    book::{ObviousLines, Panel, Screen},
+    icons::icon,
+    layout::{Button, Layout, TIP_PAD, WORDS},
+    shelf::{Fonts, Look},
+    turn::{self, Leaf, Leaving, Turn},
 };
 
-pub const DESK: Color = Color::srgb(0.23, 0.18, 0.15);
-const PAPER: Color = Color::srgb(0.95, 0.91, 0.82);
-const INK: Color = Color::srgb(0.20, 0.17, 0.15);
-const FAINT_INK: Color = Color::srgb(0.42, 0.36, 0.30);
+mod library;
+mod tablet;
+
 const RED_PENCIL: Color = Color::srgb(0.78, 0.10, 0.10);
-const HIGHLIGHT: Color = Color::srgba(0.75, 0.55, 0.25, 0.16);
 /// Lies over the grid while the player tests an idea.
 const TRACING_PAPER: Color = Color::srgba(0.80, 0.90, 0.95, 0.75);
+/// For the signs of the player, which must not look like marks.
+const THOUGHT: Color = Color::srgb(0.45, 0.24, 0.58);
 /// Marks what a lesson is talking about.
 const GUIDE: Color = Color::srgb(0.10, 0.42, 0.55);
 
@@ -28,12 +30,28 @@ const LINE: f32 = 3.0;
 const TEXT: f32 = 4.0;
 const STRIKE: f32 = 4.5;
 const BADGE: f32 = 6.0;
-/// Added to everything on the settings panel, which covers the page.
+/// Added to everything on a panel or menu, which covers the page.
 const PANEL: f32 = 10.0;
 
 /// Everything that is drawn again when the book or the window changes.
 #[derive(Component)]
-pub struct Drawing;
+pub struct Drawing(pub Part);
+
+/// What a drawing belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Page,
+    /// The cover of a book while it opens.
+    Cover,
+    /// The empty place on the shelf that this book leaves.
+    Gap,
+    /// A panel or menu over the page, which is put away before the page turns.
+    Panel,
+}
+
+/// The line with the time and the number of moves.
+#[derive(Component)]
+pub struct Clock;
 
 #[derive(Component)]
 pub enum Highlight {
@@ -45,55 +63,86 @@ pub fn spawn_highlights(commands: &mut Commands) {
     for highlight in [Highlight::Row, Highlight::Column] {
         commands.spawn((
             highlight,
-            Sprite::from_color(HIGHLIGHT, Vec2::ONE),
+            Sprite::from_color(Color::NONE, Vec2::ONE),
             Visibility::Hidden,
         ));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn redraw(
     mut commands: Commands,
     book: Res<Book>,
     area: Res<Area>,
-    old: Query<Entity, With<Drawing>>,
+    mut desk: ResMut<ClearColor>,
+    fonts: Res<Fonts>,
+    mut turn: ResMut<Turn>,
+    old: Query<(Entity, &Drawing, Has<Leaving>)>,
+    leaves: Query<Entity, With<Leaf>>,
 ) {
-    for entity in &old {
-        commands.entity(entity).despawn();
+    turn::settle(&mut commands, &old, &leaves);
+    let turns = turn.go_to(&book, (desk.0, book.look().desk));
+    for (entity, drawing, leaving) in &old {
+        if leaving || drawing.0 != Part::Page {
+            continue;
+        }
+        if turns {
+            // The old page is still needed until the turn is over.
+            commands.entity(entity).insert(Leaving).remove::<Clock>();
+        } else {
+            commands.entity(entity).despawn();
+        }
     }
     let layout = Layout::new(&book, area.0);
     let mut artist = Artist {
         commands,
         book: &book,
+        look: book.look(),
+        part: Part::Page,
+        fonts: &fonts,
         layout,
     };
-    artist.shape(PAPER, Vec2::ZERO, artist.layout.page, 0.0, 0.0);
-    if book.tree_open() {
-        artist.tree();
-    } else {
-        artist.tracing_paper();
-        artist.grid();
-        artist.fold();
-        artist.marks();
-        artist.tile_numbers();
-        artist.clues();
-        artist.minimap();
-        artist.guide();
-        artist.words();
-        artist.drag_count();
+    desk.0 = artist.look.desk;
+    match book.screen() {
+        Screen::Shelf => artist.shelf(),
+        Screen::Chapters => artist.chapters(),
+        Screen::Page => artist.puzzle_page(),
     }
-    if book.settings_open {
-        artist.settings_panel();
-    }
+    artist.panel();
     artist.buttons();
+    let page = Rect::from_center_size(Vec2::ZERO, artist.layout.page);
+    if let Some((volume, sheet)) = turn.cover(page) {
+        artist.loose_cover(volume, sheet);
+    }
 }
 
 struct Artist<'a, 'w, 's> {
     commands: Commands<'w, 's>,
     book: &'a Book,
+    look: &'static Look,
+    fonts: &'a Fonts,
+    part: Part,
     layout: Layout,
 }
 
 impl Artist<'_, '_, '_> {
+    fn puzzle_page(&mut self) {
+        let page = Rect::from_center_size(Vec2::ZERO, self.layout.page);
+        self.shape(self.look.paper, Vec2::ZERO, page.size(), 0.0, 0.0);
+        self.border(page);
+        self.tracing_paper();
+        self.grid();
+        self.fold();
+        self.marks();
+        self.tile_numbers();
+        self.clues();
+        self.minimap();
+        self.guide();
+        self.words();
+        self.tip();
+        self.drag_count();
+    }
+
     fn grid(&mut self) {
         let Layout {
             width,
@@ -110,7 +159,7 @@ impl Artist<'_, '_, '_> {
         for i in 0..=shown.0 {
             let at = grid + Vec2::new(i as f32 * cell, -size.y / 2.0);
             self.shape(
-                INK,
+                self.look.ink,
                 at,
                 Vec2::new(thickness(first.0 + i, width), size.y),
                 LINE,
@@ -120,7 +169,7 @@ impl Artist<'_, '_, '_> {
         for i in 0..=shown.1 {
             let at = grid + Vec2::new(size.x / 2.0, -(i as f32) * cell);
             self.shape(
-                INK,
+                self.look.ink,
                 at,
                 Vec2::new(size.x, thickness(first.1 + i, height)),
                 LINE,
@@ -163,9 +212,9 @@ impl Artist<'_, '_, '_> {
         );
         let at = self.layout.centre(x, y) + side * (self.layout.cell / 2.0 + 10.0);
         let size = Vec2::new(34.0, 26.0);
-        self.shape(PAPER, at, size + 4.0, BADGE, 0.0);
+        self.shape(self.look.paper, at, size + 4.0, BADGE, 0.0);
         self.shape(GUIDE, at, size, BADGE + 0.1, 0.0);
-        self.text_at(&count.to_string(), 17.0, PAPER, at, BADGE + 0.2);
+        self.text_at(&count.to_string(), 17.0, self.look.paper, at, BADGE + 0.2);
     }
 
     fn marks(&mut self) {
@@ -177,6 +226,7 @@ impl Artist<'_, '_, '_> {
                 match self.book.board().cell(x, y) {
                     Cell::Filled(colour) => self.fill(x, y, colour),
                     Cell::Crossed if !solved => self.cross(x, y, &numbers),
+                    Cell::Empty if !solved => self.sign(x, y, &numbers),
                     _ => {}
                 }
             }
@@ -193,7 +243,11 @@ impl Artist<'_, '_, '_> {
         for (number, (x, y), at) in self.layout.tile_numbers() {
             let board = self.book.board();
             let filled = matches!(board.cell(x, y), Cell::Filled(_)) && !board.is_traced(x, y);
-            let ink = if filled { PAPER } else { INK.with_alpha(0.8) };
+            let ink = if filled {
+                self.look.paper
+            } else {
+                self.look.ink.with_alpha(0.8)
+            };
             self.text(&number.to_string(), size, ink, at);
         }
     }
@@ -219,24 +273,52 @@ impl Artist<'_, '_, '_> {
                 0.0,
             );
             let inside = Rect::from_center_size(centre, Vec2::splat(cell * 0.72));
-            self.frame(PAPER, inside, (cell * 0.05).max(1.5), MARK + 0.4);
+            self.frame(self.look.paper, inside, (cell * 0.05).max(1.5), MARK + 0.4);
         }
-        self.symbol(colour, centre, cell * 0.14, MARK + 0.5);
+        // The finished picture is shown without them.
+        if self.book.puzzle().colours.len() > 1 && !self.book.is_solved() {
+            // Four dots only fit in a row if they are smaller.
+            let dot = if colour == 3 { 0.11 } else { 0.14 };
+            self.symbol(colour, centre, cell * dot, MARK + 0.5);
+        }
     }
 
-    fn cross(&mut self, x: usize, y: usize, numbers: &[(usize, (usize, usize), Vec2)]) {
-        let (mut centre, mut length) = (self.layout.centre(x, y), self.layout.cell * 0.5);
+    /// Where to draw in a tile and how much smaller, to leave room for its counting number.
+    fn beside_number(
+        &self,
+        x: usize,
+        y: usize,
+        numbers: &[(usize, (usize, usize), Vec2)],
+    ) -> (Vec2, f32) {
+        let (mut centre, mut share) = (self.layout.centre(x, y), 1.0);
         if self.layout.cell < 40.0 {
-            // Small tiles need room for their counting number: shrink, and move away from it.
             for (_, _, at) in numbers.iter().filter(|(_, tile, _)| *tile == (x, y)) {
-                length = self.layout.cell * 0.32;
+                share = 0.64;
                 centre -= (*at - self.layout.centre(x, y)).signum() * self.layout.cell * 0.16;
             }
         }
+        (centre, share)
+    }
+
+    /// A note of the player to themself.
+    fn sign(&mut self, x: usize, y: usize, numbers: &[(usize, (usize, usize), Vec2)]) {
+        let Some(sign) = self.book.board().sign(x, y) else {
+            return;
+        };
+        let (centre, share) = self.beside_number(x, y, numbers);
+        let traced = self.book.board().is_traced(x, y);
+        let ink = THOUGHT.with_alpha(if traced { 0.65 } else { 1.0 });
+        let size = self.layout.cell * 0.56 * share.max(0.8);
+        self.text(SIGNS[usize::from(sign)], size, ink, centre);
+    }
+
+    fn cross(&mut self, x: usize, y: usize, numbers: &[(usize, (usize, usize), Vec2)]) {
+        let (centre, share) = self.beside_number(x, y, numbers);
+        let length = self.layout.cell * 0.5 * share;
         let ink = if self.book.board().is_traced(x, y) {
             GUIDE
         } else {
-            FAINT_INK
+            self.look.faint
         };
         for (salt, angle) in [(6, 45.0_f32), (7, -45.0)] {
             let turn = angle.to_radians() + wobble(x, y, salt) * 0.12;
@@ -278,7 +360,12 @@ impl Artist<'_, '_, '_> {
         let in_colour = self.book.puzzle().colours.len() > 1;
         let font = step * 0.78;
         if clue.is_empty() {
-            self.text("0", font, if possible { INK } else { RED_PENCIL }, last);
+            self.text(
+                "0",
+                font,
+                if possible { self.look.ink } else { RED_PENCIL },
+                last,
+            );
         }
         for (place, (block, &finished)) in clue.iter().zip(finished).rev().enumerate() {
             let at = last + away * step * place as f32;
@@ -288,7 +375,11 @@ impl Artist<'_, '_, '_> {
                 let chip = self
                     .shade(block.colour)
                     .with_alpha(if finished { 0.3 } else { 1.0 });
-                let number = if finished { INK } else { PAPER };
+                let number = if finished {
+                    self.look.ink
+                } else {
+                    self.look.paper
+                };
                 self.shape(chip, at, Vec2::splat(step * 0.9), MARK, 0.0);
                 self.symbol(
                     block.colour,
@@ -296,14 +387,10 @@ impl Artist<'_, '_, '_> {
                     step * 0.11,
                     LINE,
                 );
-                if block.colour > 0 {
-                    (number, step * 0.63, step * 0.11)
-                } else {
-                    (number, font, 0.0)
-                }
+                (number, step * 0.63, step * 0.11)
             } else {
                 (
-                    if possible { INK } else { RED_PENCIL }.with_alpha(fade),
+                    if possible { self.look.ink } else { RED_PENCIL }.with_alpha(fade),
                     font,
                     0.0,
                 )
@@ -315,7 +402,7 @@ impl Artist<'_, '_, '_> {
                 at + Vec2::new(0.0, lift),
             );
             if finished {
-                self.shape(INK, at, Vec2::new(step * 0.85, 1.5), STRIKE, 0.6);
+                self.shape(self.look.ink, at, Vec2::new(step * 0.85, 1.5), STRIKE, 0.6);
             }
         }
         if !possible {
@@ -331,13 +418,13 @@ impl Artist<'_, '_, '_> {
         }
     }
 
-    /// Each colour is also marked by a number of dots: none for the first, then one, two, three.
+    /// Each colour is also marked by dots: as many as the number of its key.
     fn symbol(&mut self, colour: Colour, at: Vec2, dot: f32, height: f32) {
-        for i in 0..colour {
-            let offset = (f32::from(i) - f32::from(colour - 1) / 2.0) * dot * 1.9;
+        for i in 0..=colour {
+            let offset = (f32::from(i) - f32::from(colour) / 2.0) * dot * 1.9;
             let at = at + Vec2::new(offset, 0.0);
             self.shape(
-                PAPER,
+                self.look.paper,
                 at,
                 Vec2::splat(dot),
                 height,
@@ -353,7 +440,7 @@ impl Artist<'_, '_, '_> {
         };
         let scale = map.width() / self.layout.width as f32;
         let place = |x: f32, y: f32| Vec2::new(map.min.x + x * scale, map.max.y - y * scale);
-        self.frame(FAINT_INK, map, 1.0, ON_PAPER);
+        self.frame(self.look.faint, map, 1.0, ON_PAPER);
         for y in 0..self.layout.height {
             for x in 0..self.layout.width {
                 if let Cell::Filled(colour) = self.book.board().cell(x, y) {
@@ -443,6 +530,7 @@ impl Artist<'_, '_, '_> {
                 }
             }
             Goal::Trace => self.point_at(Button::StartTracing),
+            Goal::Sign => self.point_at(Button::Notes),
             Goal::Finish => {}
         }
     }
@@ -462,229 +550,240 @@ impl Artist<'_, '_, '_> {
             book.era().name
         };
         let at = self.layout.title;
-        self.text(title, 30.0, INK, at);
-        let count = format!("Page {} of {}", book.page_number(), book.page_count());
-        let (count, ink) = if book.save_failed {
-            (format!("{count} - not saved!"), RED_PENCIL)
+        self.title(title, 24.0, self.look.ink, at, self.look);
+        let ink = if book.save_failed {
+            RED_PENCIL
         } else {
-            (count, FAINT_INK)
+            self.look.faint
         };
-        self.text(&count, 15.0, ink, at - Vec2::new(0.0, 32.0));
-
-        let mut note = puzzle.note.clone();
-        let new_eras = book.new_eras();
-        if !new_eras.is_empty() {
-            note += &format!(
-                "\nNew on the tree: {}. Press E to see it.",
-                new_eras.join(", ")
+        self.commands.spawn((
+            Drawing(self.part),
+            Clock,
+            Text2d::new(progress(book)),
+            TextFont::from_font_size(14.0),
+            TextColor(ink),
+            Transform::from_translation((at - Vec2::new(0.0, 31.0)).extend(TEXT)),
+        ));
+        for rule in self.layout.rules.clone() {
+            self.shape(
+                self.look.faint.with_alpha(0.4),
+                rule.center(),
+                rule.size(),
+                ON_PAPER,
+                0.0,
             );
         }
-        let words = match book.step() {
-            _ if solved => note.as_str(),
-            Some(step) => step.text.as_str(),
-            None if book.board().is_tracing() => {
-                "You are drawing on tracing paper. Keep your idea, or discard it to go back."
-            }
-            None if puzzle.mirrored => {
-                "This glyph is symmetrical. The two sides of the dashed fold match."
-            }
-            None => "",
-        };
-        let ink = if book.step().is_some() { GUIDE } else { INK };
-        self.paragraph(words, ink, self.layout.words);
+    }
 
-        let asking = book.asks_to_restart();
-        let ink = if asking { RED_PENCIL } else { FAINT_INK };
-        let controls = match (solved, self.layout.controls_stacked) {
-            (true, true) if asking => "Erase this picture?\nR: yes, start again   Esc: no",
-            (true, false) if asking => "Erase this picture?  R yes, start again  Esc no",
-            (true, _) => "R  start again",
-            (false, true) => {
-                "Left-click or F: fill\nRight-click or X: cross\n\
-                 Hold and move to drag\nZ: undo   Y: redo"
-            }
-            (false, false) => "Left/F fill  Right/X cross  hold to drag  Z undo  Y redo",
+    fn tip(&mut self) {
+        let Some(tip) = self.layout.tip.clone() else {
+            return;
         };
-        self.text(controls, 14.0, ink, self.layout.controls);
+        let inside = tip.rect.inflate(-TIP_PAD);
+        if self.book.has_lesson() {
+            // Only words, to leave all attention to the puzzle.
+            self.paragraph(&tip.text, self.look.ink, inside);
+        } else {
+            self.tablet(tip.rect, PANEL + ON_PAPER);
+            self.lines_of_text(&tip.text, self.look.ink, inside, PANEL + TEXT);
+        }
+    }
+
+    /// Text that starts at the left, for tips and panels.
+    fn lines_of_text(&mut self, words: &str, ink: Color, area: Rect, height: f32) {
+        self.commands.spawn((
+            Drawing(self.part),
+            Text2d::new(words),
+            TextFont::from_font_size(WORDS),
+            TextColor(ink),
+            TextBounds::new_horizontal(area.width()),
+            Anchor::TOP_LEFT,
+            Transform::from_xyz(area.min.x, area.max.y, height),
+        ));
     }
 
     fn paragraph(&mut self, words: &str, ink: Color, area: Rect) {
+        self.paragraph_at(words, ink, area, TEXT);
+    }
+
+    fn paragraph_at(&mut self, words: &str, ink: Color, area: Rect, height: f32) {
         self.commands.spawn((
-            Drawing,
+            Drawing(self.part),
             Text2d::new(words),
-            TextFont::from_font_size(16.0),
+            TextFont::from_font_size(WORDS),
             TextColor(ink),
             TextLayout::justify(Justify::Center),
             TextBounds::new_horizontal(area.width()),
             Anchor::TOP_CENTER,
-            Transform::from_xyz(area.center().x, area.max.y, TEXT),
+            Transform::from_xyz(area.center().x, area.max.y, height),
         ));
     }
 
-    /// The history tree, where the player chooses an era.
-    fn tree(&mut self) {
-        let (book, page) = (self.book, self.layout.page);
-        let top = page.y / 2.0 - 38.0;
-        self.text("Glyphs of Time", 32.0, INK, Vec2::new(0.0, top));
-        let (line, ink) = if book.save_failed {
-            ("Your progress is not saved!", RED_PENCIL)
-        } else {
-            ("Choose an era", FAINT_INK)
-        };
-        self.text(line, 15.0, ink, Vec2::new(0.0, top - 32.0));
-
-        for (era, content) in ERAS.iter().enumerate() {
-            let card = self.layout.era_cards[era];
-            for parent in content.parents() {
-                let from = self.layout.era_cards[parent];
-                self.link(from, card, book.is_unlocked(era));
-            }
-            self.era_card(era, card);
-        }
-        let words = Rect::new(
-            -page.x / 2.0 + 30.0,
-            -page.y / 2.0 + 60.0,
-            page.x / 2.0 - 30.0,
-            -page.y / 2.0 + TREE_FOOTER + 4.0,
-        );
-        self.paragraph(&book.about_era(book.chosen_era()), INK, words);
+    fn panel(&mut self) {
+        self.part = Part::Panel;
+        self.panel_or_menu();
+        self.part = Part::Page;
     }
 
-    /// A line between two eras, dashed until the later one is open.
-    fn link(&mut self, from: Rect, to: Rect, open: bool) {
-        let wide = to.center().x - from.center().x > from.width();
-        let (start, end) = if wide {
-            (
-                Vec2::new(from.max.x, from.center().y),
-                Vec2::new(to.min.x, to.center().y),
-            )
-        } else {
-            (
-                Vec2::new(from.center().x, from.min.y),
-                Vec2::new(to.center().x, to.max.y),
-            )
-        };
-        let way = end - start;
-        let turn = way.to_angle();
-        if open {
-            let size = Vec2::new(way.length(), 3.0);
-            self.shape(INK, (start + end) / 2.0, size, ON_PAPER, turn);
+    fn panel_or_menu(&mut self) {
+        let (Some(kind), Some(sheet)) = (self.book.panel(), self.layout.panel) else {
+            if let Some(menu) = self.layout.menu {
+                self.shape(self.look.paper, menu.center(), menu.size(), PANEL, 0.0);
+                self.frame(self.look.faint, menu, 1.5, PANEL + 0.5);
+            }
             return;
+        };
+        let shadow = self.look.desk.with_alpha(0.6);
+        self.shape(shadow, Vec2::ZERO, self.layout.page, PANEL - 1.0, 0.0);
+        if kind == Panel::Finished {
+            return self.finished(sheet);
         }
-        let dashes = (way.length() / 12.0).round().max(1.0);
-        for i in 0..dashes as usize {
-            let at = start + way * ((i as f32 + 0.5) / dashes);
-            self.shape(FAINT_INK, at, Vec2::new(6.0, 2.0), ON_PAPER, turn);
-        }
-    }
-
-    fn era_card(&mut self, era: usize, card: Rect) {
-        let (content, open) = (&ERAS[era], self.book.is_unlocked(era));
-        let playable = open && !content.pages.is_empty();
-        let ink = if playable { INK } else { FAINT_INK };
-        self.shape(PAPER, card.center(), card.size(), MARK, 0.0);
-        if playable {
-            self.shape(HIGHLIGHT, card.center(), card.size(), MARK + 0.1, 0.0);
-        }
-        if era == self.book.chosen_era() {
-            self.frame(GUIDE, card, 4.0, LINE);
-        } else {
-            self.frame(ink, card, if playable { 2.0 } else { 1.0 }, LINE);
-        }
-        let (middle, top) = (card.center().x, card.max.y);
-        self.text(content.age, 12.0, FAINT_INK, Vec2::new(middle, top - 16.0));
-        self.text(content.name, 18.0, ink, Vec2::new(middle, top - 37.0));
-
-        // One tile for each page, filled when it is solved.
-        let solved = self.book.solved_pages(era);
-        let step = ((card.width() - 20.0) / solved.len().max(1) as f32).min(18.0);
-        for (i, &done) in solved.iter().enumerate() {
-            let offset = (i as f32 - (solved.len() - 1) as f32 / 2.0) * step;
-            let tile = Rect::from_center_size(
-                Vec2::new(middle + offset, top - 61.0),
-                Vec2::splat(step * 0.72),
-            );
-            self.frame(ink, tile, 1.0, LINE);
-            if done {
-                self.shape(ink, tile.center(), tile.size(), LINE, 0.0);
+        self.shape(self.look.paper, sheet.center(), sheet.size(), PANEL, 0.0);
+        self.frame(self.look.ink, sheet, 2.0, PANEL + 0.5);
+        let era = self.book.era();
+        let title = match kind {
+            Panel::Settings => "Settings",
+            Panel::Help => "How to play",
+            Panel::Details => era.name,
+            Panel::Restart => "Start again?",
+            Panel::Finished => return,
+        };
+        let at = Vec2::new(sheet.center().x, sheet.max.y - 32.0);
+        self.text_at(title, 24.0, self.look.ink, at, PANEL + TEXT);
+        let mut inside = sheet.inflate(-28.0);
+        inside.max.y = sheet.max.y - 62.0;
+        match kind {
+            Panel::Settings | Panel::Finished => {}
+            Panel::Help => {
+                let rows = HELP.map(|(keys, what)| format!("{keys:<19}{what}"));
+                let text = rows.join("\n");
+                self.lines_of_text(&text, self.look.ink, inside, PANEL + TEXT);
+            }
+            Panel::Restart => {
+                let text = "This erases everything on the page. It cannot be undone.";
+                self.lines_of_text(text, RED_PENCIL, inside, PANEL + TEXT);
+            }
+            Panel::Details => {
+                let puzzle = self.book.puzzle();
+                // Before the page is solved once, the name and the story would give it away.
+                let picture = if self.book.is_page_solved(self.book.open_place()) {
+                    format!("{}\n{}", puzzle.name, puzzle.note)
+                } else {
+                    "Solve this page to read the story of its picture.".into()
+                };
+                let text = format!("{}\n\n{}\n\n{picture}", self.book.volume().name, era.about);
+                self.lines_of_text(&text, self.look.ink, inside, PANEL + TEXT);
             }
         }
-        let count = solved.iter().filter(|done| **done).count();
-        let state = match (content.pages.is_empty(), open) {
-            (true, _) => "Coming later".into(),
-            (false, false) => "Locked".into(),
-            (false, true) => format!("{count} of {} solved", solved.len()),
-        };
-        self.text(&state, 13.0, ink, Vec2::new(middle, top - 84.0));
-    }
-
-    fn settings_panel(&mut self) {
-        let panel = self.layout.settings_panel;
-        self.shape(
-            DESK.with_alpha(0.6),
-            Vec2::ZERO,
-            self.layout.page,
-            PANEL - 1.0,
-            0.0,
-        );
-        self.shape(PAPER, panel.center(), panel.size(), PANEL, 0.0);
-        self.frame(INK, panel, 2.0, PANEL + 0.5);
-        let at = Vec2::new(panel.center().x, panel.max.y - 36.0);
-        self.text_at("Settings", 26.0, INK, at, PANEL + TEXT);
     }
 
     fn buttons(&mut self) {
-        let base = if self.book.settings_open { PANEL } else { 0.0 };
+        let on_panel = self.book.panel().is_some();
+        for (button, rect) in self.layout.covered.clone() {
+            self.button(button, rect, 0.0);
+        }
         for (button, rect) in self.layout.buttons.clone() {
-            let label = match button {
-                Button::Pencil(colour) => {
-                    self.pencil(colour, rect);
-                    continue;
+            let in_menu = matches!(button, Button::Sign(_) | Button::ClearSigns);
+            let base = if on_panel || in_menu { PANEL } else { 0.0 };
+            self.part = if base > 0.0 { Part::Panel } else { Part::Page };
+            self.button(button, rect, base);
+        }
+        self.part = Part::Page;
+    }
+
+    fn button(&mut self, button: Button, rect: Rect, base: f32) {
+        // A button that has nothing to do now stays in its place, but fades.
+        let ready = self.book.can_press(button);
+        let strength = if ready { 1.0 } else { 0.3 };
+        // The shelf is dark, except for the sheets that lie over it.
+        let on_wall = self.book.screen() == Screen::Shelf && base == 0.0;
+        let ink = if on_wall {
+            self.look.trim
+        } else {
+            self.look.ink
+        }
+        .with_alpha(strength);
+        match button {
+            Button::Volume(_) | Button::Era(_) | Button::Page(_) => return,
+            Button::Pencil(colour) => return self.pencil(colour, rect, strength),
+            Button::Sign(sign) => return self.sign_choice(sign, rect, base),
+            Button::Notes => {
+                // Shows the sign that is in use, or the first one as an example.
+                let picked = self.book.picked_sign();
+                if picked.is_some() {
+                    self.frame(self.look.ink, rect, 3.0, ON_PAPER);
                 }
-                Button::PreviousPage => "Back (B)".into(),
-                Button::NextPage => "Next (N)".into(),
-                Button::ZoomIn => "+".into(),
-                Button::ZoomOut => "-".into(),
-                Button::FillObvious => "Fill obvious (O)".into(),
-                Button::StartTracing => "Trace (T)".into(),
-                Button::KeepTracing => "Keep (Enter)".into(),
-                Button::DiscardTracing => "Discard (Esc)".into(),
-                Button::Era(_) => continue,
-                Button::Eras if self.book.tree_open() => "Back to page (E)".into(),
-                Button::Eras => "Eras (E)".into(),
-                Button::Settings if self.book.settings_open => "Done (S)".into(),
-                Button::Settings => "Settings (S)".into(),
-                Button::AutoCross => {
-                    let state = if self.book.auto_cross() { "on" } else { "off" };
-                    format!("1  Cross out finished lines: {state}")
-                }
-                Button::ObviousLines => {
-                    let state = match self.book.obvious_lines() {
-                        ObviousLines::Leave => "leave to me",
-                        ObviousLines::Offer => "offer to fill",
-                        ObviousLines::Fill => "fill on new pages",
-                    };
-                    format!("2  Obvious lines: {state}")
-                }
-            };
-            self.frame(FAINT_INK, rect, 1.5, base + ON_PAPER);
-            self.text_at(&label, 15.0, INK, rect.center(), base + TEXT);
+                let name = SIGNS[usize::from(picked.unwrap_or(0))];
+                let violet = THOUGHT.with_alpha(strength);
+                let at = rect.center();
+                self.text(name, 24.0, violet, at - Vec2::new(9.0, 0.0));
+                self.icon(button, at + Vec2::new(14.0, 0.0), ink, base);
+                return;
+            }
+            // There is room for words on a panel.
+            _ if !has_words(button) && base == 0.0 => {
+                self.icon(button, rect.center(), ink, base);
+                return;
+            }
+            _ => {}
+        }
+        if button != Button::ClearSigns {
+            let line = self.look.faint.with_alpha(strength);
+            self.frame(line, rect, 1.5, base + ON_PAPER);
+        }
+        let label = if button == Button::ClearSigns {
+            "Clear".into()
+        } else {
+            name(self.book, button)
+        };
+        self.text_at(&label, 14.0, ink, rect.center(), base + TEXT);
+    }
+
+    fn icon(&mut self, button: Button, at: Vec2, ink: Color, base: f32) {
+        const HALF: f32 = 11.0;
+        const THICK: f32 = 2.2;
+        let Some(icon) = icon(button) else {
+            return;
+        };
+        for line in icon.lines {
+            for ends in line.windows(2) {
+                let (from, to) = (at + ends[0] * HALF, at + ends[1] * HALF);
+                let way = to - from;
+                let size = Vec2::new(way.length() + THICK * 0.7, THICK);
+                self.shape(ink, (from + to) / 2.0, size, base + LINE, way.to_angle());
+            }
+        }
+        for block in icon.blocks {
+            let middle = at + block.center() * HALF;
+            self.shape(ink, middle, block.size() * HALF, base + LINE, 0.0);
         }
     }
 
-    fn pencil(&mut self, colour: Colour, rect: Rect) {
+    fn pencil(&mut self, colour: Colour, rect: Rect, strength: f32) {
         let at = rect.center();
-        if colour == self.book.pencil() {
-            self.frame(INK, rect, 3.0, ON_PAPER);
+        if colour == self.book.pencil() && self.book.picked_sign().is_none() && strength == 1.0 {
+            self.frame(self.look.ink, rect.inflate(-1.0), 3.0, ON_PAPER);
         }
-        self.shape(self.shade(colour), at, Vec2::splat(PENCIL_SIZE), MARK, 0.0);
-        self.symbol(colour, at + Vec2::new(0.0, 9.0), 6.0, LINE);
-        self.text(
-            &(colour + 1).to_string(),
-            15.0,
-            PAPER,
-            at - Vec2::new(0.0, 6.0),
-        );
+        let shade = self.shade(colour).with_alpha(strength);
+        self.shape(shade, at, rect.size() - 9.0, MARK, 0.0);
+        // Four dots only fit in a row if they are smaller.
+        let dot = if colour == 3 { 4.0 } else { 5.0 };
+        self.symbol(colour, at + Vec2::new(0.0, 8.0), dot, LINE);
+        let number = (colour + 1).to_string();
+        self.text(&number, 15.0, self.look.paper, at - Vec2::new(0.0, 6.0));
+    }
+
+    fn sign_choice(&mut self, sign: Sign, rect: Rect, base: f32) {
+        let at = rect.center();
+        if self.book.picked_sign() == Some(sign) {
+            self.frame(self.look.ink, rect.inflate(-1.0), 2.0, base + LINE);
+        }
+        let name = SIGNS[usize::from(sign)];
+        let left = at - Vec2::new(8.0, 0.0);
+        self.text_at(name, 22.0, THOUGHT, left, base + TEXT);
+        let key = sign_key(sign).to_string();
+        let right = at + Vec2::new(16.0, 0.0);
+        self.text_at(&key, 12.0, self.look.faint, right, base + TEXT);
     }
 
     fn shade(&self, colour: Colour) -> Color {
@@ -716,10 +815,26 @@ impl Artist<'_, '_, '_> {
 
     fn shape(&mut self, colour: Color, at: Vec2, size: Vec2, height: f32, turn: f32) {
         self.commands.spawn((
-            Drawing,
+            Drawing(self.part),
             Sprite::from_color(colour, size),
             Transform::from_translation(at.extend(height))
                 .with_rotation(Quat::from_rotation_z(turn)),
+        ));
+    }
+
+    /// Text in the lettering of a book.
+    fn title(&mut self, text: &str, size: f32, colour: Color, at: Vec2, look: &Look) {
+        self.title_at(text, size, colour, at.extend(TEXT), look);
+    }
+
+    fn title_at(&mut self, text: &str, size: f32, colour: Color, at: Vec3, look: &Look) {
+        self.commands.spawn((
+            Drawing(self.part),
+            Text2d::new(text),
+            self.fonts.title(look.lettering, size),
+            TextColor(colour),
+            TextLayout::justify(Justify::Center),
+            Transform::from_translation(at),
         ));
     }
 
@@ -729,13 +844,232 @@ impl Artist<'_, '_, '_> {
 
     fn text_at(&mut self, text: &str, size: f32, colour: Color, at: Vec2, height: f32) {
         self.commands.spawn((
-            Drawing,
+            Drawing(self.part),
             Text2d::new(text),
             TextFont::from_font_size(size),
             TextColor(colour),
             TextLayout::justify(Justify::Center),
             Transform::from_translation(at.extend(height)),
         ));
+    }
+}
+
+/// The keys and what they do.
+const HELP: [(&str, &str); 16] = [
+    ("Left-click, F", "Draw"),
+    ("Right-click, X", "Cross out"),
+    ("Hold and move", "Draw a line"),
+    ("Arrow keys", "Move the cursor"),
+    ("1 to 4", "Pick a colour"),
+    ("5 to 8", "Pick a note. Notes are only for you"),
+    ("C", "Clear all notes"),
+    ("Z, Y", "Undo, redo"),
+    ("T", "Test an idea on tracing paper"),
+    ("Enter, Esc", "Keep the idea, or discard it"),
+    ("O", "Fill the obvious lines"),
+    ("R", "Start the page again"),
+    ("G", "Show or hide a tip or the story"),
+    ("+, -, mouse wheel", "Zoom"),
+    ("B, N", "Previous page, next page"),
+    ("E, D, H, S", "Book, details, help, settings"),
+];
+
+/// The number key of a sign. They follow the colours.
+fn sign_key(sign: Sign) -> usize {
+    usize::from(sign) + glyphs_core::MAX_COLOURS + 1
+}
+
+/// Buttons with their name on them. The others have a picture.
+fn has_words(button: Button) -> bool {
+    matches!(
+        button,
+        Button::Play
+            | Button::Close
+            | Button::ConfirmRestart
+            | Button::AutoCross
+            | Button::ObviousLines
+            | Button::Progress
+            | Button::Turning
+            | Button::ClearSigns
+    )
+}
+
+/// What a button does, with its key.
+fn name(book: &Book, button: Button) -> String {
+    let fixed = match button {
+        Button::Pencil(colour) => {
+            let name = book.puzzle().colours[usize::from(colour)]
+                .name
+                .replace('-', " ");
+            return format!("{name} ({})", colour + 1);
+        }
+        Button::Sign(sign) => {
+            return format!("{} ({})", SIGNS[usize::from(sign)], sign_key(sign));
+        }
+        Button::Turning => {
+            let state = if book.turns_pages() { "on" } else { "off" };
+            return format!("4  Page turning: {state}");
+        }
+        Button::Progress => {
+            let state = if book.shows_progress() {
+                "shown"
+            } else {
+                "hidden"
+            };
+            return format!("3  Time and moves: {state}");
+        }
+        Button::AutoCross => {
+            let state = if book.auto_cross() { "on" } else { "off" };
+            return format!("1  Cross out finished lines: {state}");
+        }
+        Button::ObviousLines => {
+            let state = match book.obvious_lines() {
+                ObviousLines::Leave => "leave to me",
+                ObviousLines::Offer => "offer to fill",
+                ObviousLines::Fill => "fill on new pages",
+            };
+            return format!("2  Obvious lines: {state}");
+        }
+        Button::Play => {
+            let Some(page) = book.chosen_page() else {
+                return "Nothing to play yet".into();
+            };
+            let number = page - book.pages_of(book.chosen_era()).start + 1;
+            return format!("Open page {number} (Enter)");
+        }
+        // These are drawn in their own way.
+        Button::Volume(_) | Button::Era(_) | Button::Page(_) => "",
+        Button::Notes => "Notes (5 to 8)",
+        Button::ClearSigns => "Clear all notes (C)",
+        Button::Undo => "Undo (Z)",
+        Button::Redo => "Redo (Y)",
+        Button::Restart => "Start again (R)",
+        Button::ConfirmRestart => "Yes, erase (R)",
+        Button::Close if book.panel() == Some(Panel::Restart) => "No, keep it (Esc)",
+        Button::Close if book.panel() == Some(Panel::Finished) => "See the page (Esc)",
+        Button::Close => "Close (Esc)",
+        Button::PreviousPage => "Previous page (B)",
+        Button::NextPage => "Next page (N)",
+        Button::ZoomIn => "Zoom in (+)",
+        Button::ZoomOut => "Zoom out (-)",
+        Button::FillObvious => "Fill obvious lines (O)",
+        Button::StartTracing => "Tracing paper (T)",
+        Button::KeepTracing => "Keep the idea (Enter)",
+        Button::DiscardTracing => "Discard the idea (Esc)",
+        Button::Eras => match book.screen() {
+            Screen::Shelf => "Back to your page (E)",
+            Screen::Chapters => "Back to the shelf (E)",
+            Screen::Page => "Back to the book (E)",
+        },
+        Button::Settings => "Settings (S)",
+        Button::Help => "How to play (H)",
+        Button::Details => "Details (D)",
+        Button::Tip if book.is_solved() => "Story (G)",
+        Button::Tip => "Tip (G)",
+    };
+    fixed.into()
+}
+
+/// The name of the button under the mouse.
+#[derive(Component)]
+pub struct NameTag;
+
+/// Buttons only show a picture, so pointing at one shows its name and key.
+pub fn show_name(
+    mut commands: Commands,
+    book: Res<Book>,
+    area: Res<Area>,
+    hover: Res<Hover>,
+    turn: Res<Turn>,
+    mut was_away: Local<bool>,
+    old: Query<Entity, With<NameTag>>,
+) {
+    let away = turn.brings_page();
+    let same = std::mem::replace(&mut *was_away, away) == away;
+    if same && !book.is_changed() && !area.is_changed() && !hover.is_changed() {
+        return;
+    }
+    for entity in &old {
+        commands.entity(entity).despawn();
+    }
+    let Some(button) = hover.0.filter(|_| !away) else {
+        return;
+    };
+    // The name of a button would only be in the way of the menu or tip that lies next to it.
+    let on_menu = match button {
+        Button::Notes => book.notes_open(),
+        Button::Tip => book.has_passing_tip() && !book.has_lesson(),
+        _ => false,
+    };
+    let has_no_tag = matches!(
+        button,
+        Button::Volume(_) | Button::Era(_) | Button::Page(_) | Button::Play
+    );
+    if has_no_tag || book.panel().is_some() || on_menu {
+        return;
+    }
+    let layout = Layout::new(&book, area.0);
+    let Some(rect) = layout.button(button) else {
+        return;
+    };
+    let name = name(&book, button);
+    let size = Vec2::new(name.chars().count() as f32 * 8.4 + 16.0, 24.0);
+    let away = if matches!(button, Button::Sign(_) | Button::ClearSigns) {
+        // The menu has other choices above and below.
+        Vec2::new(rect.width() / 2.0 + size.x / 2.0 + 12.0, 0.0)
+    } else {
+        let side = if rect.center().y > 0.0 { -1.0 } else { 1.0 };
+        Vec2::new(0.0, side * (rect.height() / 2.0 + size.y / 2.0 + 5.0))
+    };
+    let mut at = rect.center() + away;
+    let edge = (layout.page.x - size.x) / 2.0 - 4.0;
+    at.x = at.x.clamp(-edge, edge);
+    commands.spawn((
+        NameTag,
+        Sprite::from_color(book.look().ink, size),
+        Transform::from_translation(at.extend(2.0 * PANEL)),
+    ));
+    commands.spawn((
+        NameTag,
+        Text2d::new(name),
+        TextFont::from_font_size(14.0),
+        TextColor(book.look().paper),
+        Transform::from_translation(at.extend(2.0 * PANEL + 1.0)),
+    ));
+}
+
+/// The page number, the time and the number of moves.
+fn progress(book: &Book) -> String {
+    let page = format!("Page {} of {}", book.page_number(), book.page_count());
+    if book.save_failed {
+        return format!("{page} - not saved!");
+    }
+    if !book.shows_progress() {
+        return page;
+    }
+    format!("{page}   {}", time_and_moves(book))
+}
+
+fn time_and_moves(book: &Book) -> String {
+    let seconds = book.time().as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    let time = if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    };
+    let moves = book.board().moves();
+    let unit = if moves == 1 { "move" } else { "moves" };
+    format!("{time}   {moves} {unit}")
+}
+
+/// Moves the clock on without drawing the whole page again.
+pub fn update_clock(book: Res<Book>, mut clock: Query<&mut Text2d, With<Clock>>) {
+    for mut text in &mut clock {
+        let now = progress(&book);
+        if text.0 != now {
+            text.0 = now;
+        }
     }
 }
 
@@ -755,22 +1089,28 @@ pub fn move_highlight(
     book: Res<Book>,
     area: Res<Area>,
     pointer: Res<Pointer>,
-    mut highlights: Query<(&Highlight, &mut Transform, &mut Visibility)>,
+    turn: Res<Turn>,
+    mut was_away: Local<bool>,
+    mut highlights: Query<(&Highlight, &mut Sprite, &mut Transform, &mut Visibility)>,
 ) {
-    if !book.is_changed() && !area.is_changed() && !pointer.is_changed() {
+    // Until the new page is there, its cells are somewhere else than they seem to be.
+    let away = turn.brings_page();
+    let same = std::mem::replace(&mut *was_away, away) == away;
+    if same && !book.is_changed() && !area.is_changed() && !pointer.is_changed() {
         return;
     }
     let layout = Layout::new(&book, area.0);
     let middle = layout.grid + layout.size() * Vec2::new(0.5, -0.5);
     let cell = pointer
         .0
-        .filter(|&cell| layout.shows(cell) && !book.is_solved() && !book.tree_open());
-    for (highlight, mut transform, mut visibility) in &mut highlights {
+        .filter(|&cell| layout.shows(cell) && !book.is_solved() && !book.in_library() && !away);
+    for (highlight, mut sprite, mut transform, mut visibility) in &mut highlights {
         let Some((x, y)) = cell else {
             *visibility = Visibility::Hidden;
             continue;
         };
         *visibility = Visibility::Inherited;
+        sprite.color = book.look().highlight;
         let cell = layout.centre(x, y);
         let (at, size) = match highlight {
             Highlight::Row => (
@@ -789,6 +1129,69 @@ pub fn move_highlight(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_lesson_and_note_fits_its_place() {
+        for window in [
+            Vec2::new(1200.0, 800.0),
+            Vec2::new(640.0, 560.0),
+            Vec2::new(640.0, 1000.0),
+        ] {
+            let area = crate::layout::area_for_window(window);
+            for page in 0..Book::history().total_pages() {
+                let mut book = Book::history();
+                book.open_page(page);
+                let start = book.save();
+                for step in 0..book.puzzle().steps.len() {
+                    // As if the player had come this far and then opened the game again.
+                    let saved = start.replace("step 0", &format!("step {step}"));
+                    book.load(&saved).unwrap();
+                    let layout = Layout::new(&book, area);
+                    let tip = layout.tip.as_ref().unwrap();
+                    assert_eq!(tip.text, book.puzzle().steps[step].text);
+                    let around = layout.buttons.iter().map(|(_, rect)| *rect);
+                    let paper = Rect::from_center_size(Vec2::ZERO, layout.page);
+                    assert!(paper.contains(tip.rect.min) && paper.contains(tip.rect.max));
+                    for other in around.chain([layout.puzzle_area]) {
+                        let shared = tip.rect.intersect(other);
+                        assert!(shared.is_empty(), "page {page}, step {step}, {window}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn help_fits_its_panel() {
+        let mut book = Book::ice_age_caves();
+        book.show_panel(Some(Panel::Help));
+        let layout = Layout::new(&book, Vec2::new(1200.0, 800.0));
+        let sheet = layout.panel.unwrap();
+        let close = layout.button(Button::Close).unwrap();
+        let bottom = sheet.max.y - 62.0 - HELP.len() as f32 * WORDS * 1.2;
+        assert!(bottom >= close.max.y);
+        for (keys, what) in HELP {
+            assert!(keys.len() < 19);
+            assert!((19 + what.len()) as f32 * WORDS * 0.6 <= sheet.width() - 56.0);
+        }
+    }
+
+    #[test]
+    fn every_button_on_the_page_has_a_picture() {
+        let mut book = Book::history();
+        for page in 0..book.total_pages() {
+            book.open_page(page);
+            for tracing in [false, true] {
+                if tracing {
+                    book.board_mut().start_tracing();
+                }
+                for (button, _) in Layout::new(&book, Vec2::new(1200.0, 800.0)).buttons {
+                    let drawn = matches!(button, Button::Pencil(_)) || icon(button).is_some();
+                    assert!(drawn, "{button:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn pencil_lines_stay_beside_their_own_clue() {

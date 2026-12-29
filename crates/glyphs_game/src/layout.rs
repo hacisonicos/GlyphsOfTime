@@ -1,31 +1,63 @@
 //! Where things sit on the page, for any window size. (0, 0) is the middle and y points up.
 
 use bevy::prelude::*;
-use glyphs_core::Colour;
+use glyphs_core::{Colour, SIGNS, Sign};
 
 use crate::{
     Book,
-    eras::{ERAS, depths},
+    book::{ObviousLines, Panel},
 };
+
+mod library;
+
+pub use library::{LIFT, Library, chapter_beside, spread, volume_place, volume_towards};
 
 const DESK_MARGIN: f32 = 16.0;
 const PAD: f32 = 20.0;
 const LARGEST_CELL: f32 = 64.0;
 /// Smaller cells are hard to read and hit, so big puzzles open zoomed in to this size.
 const COMFORTABLE_CELL: f32 = 30.0;
-const PANEL: f32 = 290.0;
-/// Space for the title above the tree, and for the words and buttons below it.
-const TREE_HEADER: f32 = 84.0;
-pub const TREE_FOOTER: f32 = 124.0;
+/// The bar with the title, and the bar with the tools under the puzzle.
+const TOP_BAR: f32 = 62.0;
+const BOTTOM_BAR: f32 = 42.0;
+/// The widest a tip gets, over the page and in its own place.
+const TIP: f32 = 340.0;
+const LESSON: f32 = 660.0;
+/// The space around the words of a tip, and around the tip itself.
+pub const TIP_PAD: f32 = 16.0;
+const TIP_GAP: f32 = 13.0;
+/// The window for a finished page, without its story.
+const FINISHED: Vec2 = Vec2::new(520.0, 350.0);
+/// How far the story starts from the top of that window and from its sides.
+pub const STORY: Vec2 = Vec2::new(40.0, 272.0);
+/// Size of the text that explains things.
+pub const WORDS: f32 = 15.0;
 const MINIMAP: f32 = 110.0;
-/// Width of the buttons that turn pages.
-const TURN: f32 = 96.0;
-pub const PENCIL_SIZE: f32 = 40.0;
+/// Buttons with a picture, and the space between them.
+const ICON: f32 = 38.0;
+const GAP: f32 = 4.0;
+/// A pencil to choose.
+const CHIP: f32 = 42.0;
 
 /// Something on the page that can be clicked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Pencil(Colour),
+    Sign(Sign),
+    ClearSigns,
+    Undo,
+    Redo,
+    /// Asks whether to start this page again.
+    Restart,
+    ConfirmRestart,
+    /// Opens the menu with the signs.
+    Notes,
+    Help,
+    Details,
+    /// Shows or hides the tip, or the story of a finished page.
+    Tip,
+    /// Closes the open panel.
+    Close,
     PreviousPage,
     NextPage,
     ZoomIn,
@@ -37,10 +69,20 @@ pub enum Button {
     Settings,
     AutoCross,
     ObviousLines,
-    /// Goes to the history tree, or from the tree back to the page.
+    /// Shows or hides the time and the number of moves.
+    Progress,
+    /// Whether pages turn, or change at once.
+    Turning,
+    /// Goes from the page to its book, from there to the shelf, and back to the page.
     Eras,
-    /// An era on the tree.
+    /// A book on the shelf.
+    Volume(usize),
+    /// A chapter of the open book.
     Era(usize),
+    /// A page of the chosen chapter.
+    Page(usize),
+    /// Opens the chosen page.
+    Play,
 }
 
 /// The size of the drawing area. Text keeps a readable size in small windows and grows in
@@ -48,6 +90,13 @@ pub enum Button {
 pub fn area_for_window(window: Vec2) -> Vec2 {
     let short = window.min_element().max(1.0);
     window * (short.clamp(640.0, 900.0) / short)
+}
+
+/// A slip with something that can help.
+#[derive(Clone, Debug)]
+pub struct Tip {
+    pub text: String,
+    pub rect: Rect,
 }
 
 #[derive(Clone, Debug)]
@@ -69,17 +118,51 @@ pub struct Layout {
     pub puzzle_area: Rect,
     pub minimap: Option<Rect>,
     pub title: Vec2,
-    pub words: Rect,
-    pub controls: Vec2,
-    pub controls_stacked: bool,
-    pub settings_panel: Rect,
-    /// The cards of the tree, in the order of `ERAS`. Empty while a page is shown.
-    pub era_cards: Vec<Rect>,
+    pub tip: Option<Tip>,
+    /// Thin lines between the groups of tools.
+    pub rules: Vec<Rect>,
+    pub panel: Option<Rect>,
+    /// The menu with the signs, when it is open.
+    pub menu: Option<Rect>,
+    /// Buttons that can be seen under an open panel, but not clicked.
+    pub covered: Vec<(Button, Rect)>,
+    pub library: Library,
     pub buttons: Vec<(Button, Rect)>,
 }
 
 fn rect(left: f32, top: f32, width: f32, height: f32) -> Rect {
     Rect::new(left, top - height, left + width, top)
+}
+
+/// How many lines a text takes when it is wrapped at this width. Letters are 0.6 as wide as they
+/// are high.
+pub fn text_lines(text: &str, width: f32) -> usize {
+    let letters = (width / (WORDS * 0.6)) as usize;
+    let paragraph = |text: &str| {
+        let (mut lines, mut used) = (1, 0);
+        for word in text.split_whitespace().map(|word| word.chars().count()) {
+            if used > 0 && used + 1 + word > letters {
+                (lines, used) = (lines + 1, 0);
+            }
+            used += word + usize::from(used > 0);
+        }
+        lines
+    };
+    text.lines().map(paragraph).sum()
+}
+
+fn width_of(row: &[(Button, f32)]) -> f32 {
+    let widths: f32 = row.iter().map(|(_, width)| width + GAP).sum();
+    (widths - GAP).max(0.0)
+}
+
+/// Places a row of buttons to the right of `corner`, its top-left corner.
+fn place(buttons: &mut Vec<(Button, Rect)>, row: &[(Button, f32)], corner: Vec2, height: f32) {
+    let mut left = corner.x;
+    for &(button, width) in row {
+        buttons.push((button, rect(left, corner.y, width, height)));
+        left += width + GAP;
+    }
 }
 
 /// The space the clues and minimap need beside and above the grid.
@@ -122,18 +205,6 @@ impl Clues {
 
 impl Layout {
     pub fn new(book: &Book, area: Vec2) -> Self {
-        // Use whichever arrangement leaves more room for the puzzle.
-        let beside = Self::arrange(book, area, true);
-        let stacked = Self::arrange(book, area, false);
-        match beside.0.total_cmp(&stacked.0) {
-            std::cmp::Ordering::Less => stacked.1,
-            std::cmp::Ordering::Equal if area.x < area.y => stacked.1,
-            _ => beside.1,
-        }
-    }
-
-    /// Returns the cell size that shows the whole puzzle, and the layout.
-    fn arrange(book: &Book, area: Vec2, beside: bool) -> (f32, Self) {
         let puzzle = book.puzzle();
         let (width, height) = (puzzle.width(), puzzle.height());
         let page = area - 2.0 * DESK_MARGIN;
@@ -141,102 +212,66 @@ impl Layout {
         let (top, bottom) = (page.y / 2.0 - PAD, -page.y / 2.0 + PAD);
 
         let big = width.max(height) > 10;
-        let pencils = if puzzle.colours.len() > 1 {
-            puzzle.colours.len()
-        } else {
-            0
-        };
-        // Helpers share one row, placed from its right edge.
-        let helpers: &[(Button, f32)] = if book.board().is_tracing() {
-            &[
-                (Button::DiscardTracing, 124.0),
-                (Button::KeepTracing, 118.0),
-            ]
-        } else {
-            match (book.offers_tracing(), book.offers_obvious_lines()) {
-                (true, true) => &[(Button::StartTracing, 94.0), (Button::FillObvious, 148.0)],
-                (true, false) => &[(Button::StartTracing, 94.0)],
-                (false, true) => &[(Button::FillObvious, 148.0)],
-                (false, false) => &[],
+        // Every tool has its own place, so nothing moves while the player is solving.
+        let icon = |button| (button, ICON);
+        let pencils = (0..puzzle.colours.len()).map(|c| (Button::Pencil(c as Colour), CHIP));
+        let mut groups = vec![pencils.collect::<Vec<_>>()];
+        if !book.is_guided() {
+            groups.push(vec![(Button::Notes, 56.0)]);
+        }
+        groups.push(vec![icon(Button::Undo), icon(Button::Redo)]);
+        if book.board().is_tracing() {
+            groups.push(vec![
+                icon(Button::KeepTracing),
+                icon(Button::DiscardTracing),
+            ]);
+        } else if !book.is_guided() {
+            let mut help = vec![icon(Button::StartTracing)];
+            if book.obvious_lines() != ObviousLines::Leave {
+                help.push(icon(Button::FillObvious));
             }
-        };
-        let place_helpers = |add: &mut dyn FnMut(Button, Rect), mut right: f32, top: f32| {
-            for &(button, width) in helpers {
-                add(button, rect(right - width, top, width, 36.0));
-                right -= width + 6.0;
-            }
-        };
-        let mut buttons = Vec::new();
-        let mut add = |button, rect| buttons.push((button, rect));
-        let turn_pages = |add: &mut dyn FnMut(Button, Rect), left: f32, right: f32| {
-            if book.page_number() > 1 {
-                add(Button::PreviousPage, rect(left, bottom + 36.0, TURN, 36.0));
-            }
-            if book.page_number() < book.page_count() {
-                add(
-                    Button::NextPage,
-                    rect(right - TURN, bottom + 36.0, TURN, 36.0),
-                );
-            }
-        };
+            groups.push(help);
+        }
+        groups.push(vec![icon(Button::Restart)]);
+        if big {
+            groups.push(vec![icon(Button::ZoomOut), icon(Button::ZoomIn)]);
+        }
 
-        let (room, title, words, controls);
-        if beside {
-            let panel = right - PANEL;
-            room = Rect::new(left, bottom, panel - PAD, top);
-            title = Vec2::new(panel + PANEL / 2.0, top - 18.0);
-            words = rect(panel, top - 74.0, PANEL, 176.0);
-            for colour in 0..pencils {
-                let x = panel + colour as f32 * 66.0;
-                add(
-                    Button::Pencil(colour as Colour),
-                    rect(x, top - 256.0, 52.0, 52.0),
-                );
-            }
-            place_helpers(&mut add, right, top - 316.0);
-            controls = Vec2::new(panel + PANEL / 2.0, bottom + 158.0);
-            add(Button::Settings, rect(panel, bottom + 82.0, 130.0, 36.0));
-            if big {
-                add(
-                    Button::ZoomOut,
-                    rect(right - 86.0, bottom + 82.0, 38.0, 36.0),
-                );
-                add(
-                    Button::ZoomIn,
-                    rect(right - 38.0, bottom + 82.0, 38.0, 36.0),
-                );
-            }
-            turn_pages(&mut add, panel, right);
-            add(
-                Button::Eras,
-                rect(panel + PANEL / 2.0 - 43.0, bottom + 36.0, 86.0, 36.0),
-            );
-        } else {
-            let tools = if pencils > 0 || !helpers.is_empty() || big {
-                68.0
-            } else {
-                0.0
-            };
-            room = Rect::new(left, bottom + 150.0 + tools, right, top - 66.0);
-            title = Vec2::new(0.0, top - 18.0);
-            words = rect(left, bottom + 144.0, right - left, 84.0);
-            let row = bottom + 150.0 + tools - 8.0;
-            for colour in 0..pencils {
-                let x = left + colour as f32 * 56.0;
-                add(Button::Pencil(colour as Colour), rect(x, row, 52.0, 52.0));
-            }
-            place_helpers(&mut add, right - 100.0, row - 8.0);
-            if big {
-                add(Button::ZoomOut, rect(right - 86.0, row - 8.0, 38.0, 36.0));
-                add(Button::ZoomIn, rect(right - 38.0, row - 8.0, 38.0, 36.0));
-            }
-            controls = Vec2::new(0.0, bottom + 48.0);
-            add(Button::Settings, rect(-65.0, bottom + 36.0, 130.0, 36.0));
-            turn_pages(&mut add, left, right);
-            add(
-                Button::Eras,
-                rect(-65.0 - 8.0 - 86.0, bottom + 36.0, 86.0, 36.0),
-            );
+        let mut buttons = Vec::new();
+        let mut rules = Vec::new();
+        let tools: f32 = groups.iter().map(|group| width_of(group)).sum();
+        let between = (groups.len() - 1) as f32;
+        let gap = ((right - left - tools) / between).min(26.0);
+        let bar = bottom + BOTTOM_BAR;
+
+        place(
+            &mut buttons,
+            &[icon(Button::Eras), icon(Button::Tip)],
+            Vec2::new(left, top),
+            36.0,
+        );
+        let corner = [Button::Details, Button::Help, Button::Settings].map(icon);
+        let start = Vec2::new(right - width_of(&corner), top);
+        place(&mut buttons, &corner, start, 36.0);
+        if book.page_number() > 1 {
+            buttons.push((Button::PreviousPage, rect(-150.0, top, 34.0, 36.0)));
+        }
+        if book.page_number() < book.page_count() {
+            buttons.push((Button::NextPage, rect(116.0, top, 34.0, 36.0)));
+        }
+        let title = Vec2::new(0.0, top - 18.0);
+
+        // A lesson has a place under the puzzle. Its size depends on all steps, so the puzzle stays
+        // where it is when the words change or go away.
+        let mut room = Rect::new(left, bar + TIP_GAP, right, top - TOP_BAR);
+        let widest = (right - left).min(if book.has_lesson() { LESSON } else { TIP });
+        let tall = |text: &str| {
+            let lines = text_lines(text, widest - 2.0 * TIP_PAD) as f32;
+            lines * WORDS * 1.2 + 2.0 * TIP_PAD
+        };
+        if book.has_lesson() {
+            let steps = puzzle.steps.iter().map(|step| tall(&step.text));
+            room.min.y += steps.fold(0.0, f32::max) + TIP_GAP;
         }
 
         let slots = |clues: &[Vec<_>]| clues.iter().map(Vec::len).max().unwrap_or(0).max(1) as f32;
@@ -247,19 +282,30 @@ impl Layout {
         let count = Vec2::new(width as f32, height as f32);
         let whole = clues.largest_cell(room.size(), count);
         let largest_zoom = (LARGEST_CELL / whole).max(1.0);
-        let comfortable = if big && whole < 24.0 {
+        let comfortable = if big && whole < 21.0 {
             COMFORTABLE_CELL / whole
         } else {
             1.0
         };
         let view = book.view();
         let zoom = view.zoom.unwrap_or(comfortable).clamp(1.0, largest_zoom);
-        let cell = whole * zoom;
-
-        let space = clues.space(cell);
-        // A little slack, so rounding never hides the last row at zoom 1.
-        let fit = ((room.size() - space) / cell + 0.01).floor().max(Vec2::ONE);
-        let shown = (width.min(fit.x as usize), height.min(fit.y as usize));
+        // The size of the tiles, the space for the clues, and how many tiles are shown.
+        let view_at = |zoom: f32| {
+            let cell = whole * zoom;
+            let space = clues.space(cell);
+            // A little slack, so rounding never hides the last row at zoom 1.
+            let fit = ((room.size() - space) / cell + 0.01).floor().max(Vec2::ONE);
+            let shown = (width.min(fit.x as usize), height.min(fit.y as usize));
+            (cell, space, shown)
+        };
+        // The grid is in the middle of the page, unless its clues need that room.
+        let middle_of = |(cell, space, shown): (f32, Vec2, (usize, usize)), wanted: f32| {
+            let half = shown.0 as f32 * cell / 2.0;
+            wanted.min(right - half).max(left + space.x + half)
+        };
+        let middle = middle_of(view_at(comfortable.clamp(1.0, largest_zoom)), 0.0);
+        let now = view_at(zoom);
+        let (cell, space, shown) = now;
         // A symmetrical page opens with its fold in view.
         let start = if puzzle.mirrored {
             (width - shown.0) / 2
@@ -271,7 +317,7 @@ impl Layout {
 
         let size = space + Vec2::new(shown.0 as f32, shown.1 as f32) * cell;
         let corner = Vec2::new(
-            room.center().x - size.x / 2.0,
+            middle_of(now, middle) + (space.x - size.x) / 2.0 - space.x,
             room.center().y + size.y / 2.0,
         );
         let minimap = big.then(|| {
@@ -279,27 +325,104 @@ impl Layout {
             rect(corner.x, corner.y, count.x * scale, count.y * scale)
         });
 
-        let settings_panel = Rect::from_center_size(Vec2::ZERO, Vec2::new(540.0, 270.0));
-        let mut era_cards = Vec::new();
-        if book.tree_open() {
-            buttons = tree(book, page);
-            let cards = buttons.iter();
-            era_cards = cards
-                .filter(|(button, _)| matches!(button, Button::Era(_)))
-                .map(|(_, card)| *card)
-                .collect();
-        }
-        if book.settings_open {
-            // Only the settings can be clicked while they are open.
-            let row = |i: f32| rect(-240.0, 65.0 - i * 60.0, 480.0, 46.0);
-            buttons = vec![
-                (Button::AutoCross, row(0.0)),
-                (Button::ObviousLines, row(1.0)),
-                (Button::Settings, row(2.0)),
-            ];
+        // The tools stay under the middle of the puzzle as it was when the page opened, so that
+        // they do not move away from the mouse while zooming.
+        let bar_width = tools + gap * between;
+        let mut x = middle.clamp(left + bar_width / 2.0 - 0.1, right - bar_width / 2.0 + 0.1)
+            - bar_width / 2.0;
+        for (i, group) in groups.iter().enumerate() {
+            if i > 0 {
+                let at = Vec2::new(x - gap / 2.0, bar - BOTTOM_BAR / 2.0);
+                rules.push(Rect::from_center_size(at, Vec2::new(1.0, 26.0)));
+            }
+            place(&mut buttons, group, Vec2::new(x, bar), BOTTOM_BAR);
+            x += width_of(group) + gap;
         }
 
-        let layout = Self {
+        let tip = book.open_tip().map(|text| {
+            let letters = text.lines().map(|line| line.chars().count()).max();
+            // A little slack, so rounding never wraps a line that just fits.
+            let wide = letters.unwrap_or(0) as f32 * WORDS * 0.6 + 2.0 * TIP_PAD + 1.0;
+            let sheet = Vec2::new(wide.min(widest), tall(&text));
+            // Right under the puzzle, or else under its button and the line with the page number.
+            let place = if book.has_lesson() {
+                let edge = (right - left - sheet.x) / 2.0;
+                let x = middle.clamp(-edge, edge) - sheet.x / 2.0;
+                rect(x, corner.y - size.y - TIP_GAP, sheet.x, sheet.y)
+            } else {
+                rect(left, top - 62.0, sheet.x, sheet.y)
+            };
+            Tip { text, rect: place }
+        });
+
+        let mut menu = None;
+        if book.notes_open()
+            && let Some(notes) = buttons
+                .iter()
+                .find(|(button, _)| *button == Button::Notes)
+                .map(|(_, rect)| *rect)
+        {
+            let signs = (0..SIGNS.len()).map(|sign| Button::Sign(sign as Sign));
+            let choices: Vec<Button> = signs.chain([Button::ClearSigns]).collect();
+            let sheet = rect(
+                notes.min.x - 5.0,
+                notes.max.y + 8.0 + choices.len() as f32 * 44.0 + 6.0,
+                notes.width() + 10.0,
+                choices.len() as f32 * 44.0 + 6.0,
+            );
+            let items = choices.into_iter().enumerate().map(|(i, button)| {
+                let top = sheet.max.y - 4.0 - i as f32 * 44.0;
+                (button, rect(notes.min.x, top, notes.width(), 42.0))
+            });
+            // First, because they lie over everything else.
+            buttons = items.chain(buttons).collect();
+            menu = Some(sheet);
+        }
+        let (places, library) = library::arrange(book, page);
+        if book.in_library() {
+            buttons = places;
+        }
+        let mut covered = Vec::new();
+        let panel = book.panel().map(|panel| {
+            let size = match panel {
+                Panel::Settings => Vec2::new(540.0, 390.0),
+                Panel::Help => Vec2::new(560.0, 440.0),
+                Panel::Details => Vec2::new(540.0, 340.0),
+                Panel::Restart => Vec2::new(440.0, 180.0),
+                Panel::Finished => {
+                    let lines = text_lines(&book.story(), FINISHED.x - 2.0 * STORY.x);
+                    FINISHED + Vec2::new(0.0, lines as f32 * WORDS * 1.2)
+                }
+            };
+            let sheet = Rect::from_center_size(Vec2::ZERO, size);
+            // Only the panel can be clicked while it is open.
+            covered = std::mem::take(&mut buttons);
+            let row = |i: f32| rect(-240.0, 125.0 - i * 60.0, 480.0, 46.0);
+            let last = sheet.min.y + 58.0;
+            buttons = match panel {
+                Panel::Settings => vec![
+                    (Button::AutoCross, row(0.0)),
+                    (Button::ObviousLines, row(1.0)),
+                    (Button::Progress, row(2.0)),
+                    (Button::Turning, row(3.0)),
+                    (Button::Close, row(4.0)),
+                ],
+                Panel::Help | Panel::Details => {
+                    vec![(Button::Close, rect(-75.0, last, 150.0, 40.0))]
+                }
+                Panel::Restart => vec![
+                    (Button::ConfirmRestart, rect(-180.0, last, 175.0, 40.0)),
+                    (Button::Close, rect(5.0, last, 175.0, 40.0)),
+                ],
+                Panel::Finished => vec![
+                    (Button::Close, rect(-200.0, last + 4.0, 190.0, 40.0)),
+                    (book.way_on(), rect(10.0, last + 4.0, 190.0, 40.0)),
+                ],
+            };
+            sheet
+        });
+
+        Self {
             page,
             width,
             height,
@@ -313,14 +436,14 @@ impl Layout {
             puzzle_area: rect(corner.x, corner.y, size.x, size.y),
             minimap,
             title,
-            words,
-            controls,
-            controls_stacked: beside,
-            settings_panel,
-            era_cards,
+            tip,
+            rules,
+            panel,
+            menu,
+            covered,
+            library,
             buttons,
-        };
-        (whole, layout)
+        }
     }
 
     /// Size of the part of the grid that is shown.
@@ -480,82 +603,6 @@ impl Layout {
     }
 }
 
-/// Lays out the history tree: time runs to the right, or down in a tall window.
-fn tree(book: &Book, page: Vec2) -> Vec<(Button, Rect)> {
-    let bottom = -page.y / 2.0 + PAD;
-    let room = Rect::new(
-        -page.x / 2.0 + PAD,
-        bottom + TREE_FOOTER,
-        page.x / 2.0 - PAD,
-        page.y / 2.0 - PAD - TREE_HEADER,
-    );
-    let depths = depths();
-    let columns = depths.iter().max().map_or(1, |depth| depth + 1);
-    let wide = page.x >= page.y;
-    // How large a card can be when this many share a length, with room for the lines between.
-    let share =
-        |length: f32, count: usize, gap: f32| (length - gap * (count - 1) as f32) / count as f32;
-    let most = (0..columns)
-        .map(|depth| depths.iter().filter(|d| **d == depth).count())
-        .max()
-        .unwrap_or(1);
-    let (along, across) = if wide {
-        (columns, most)
-    } else {
-        (most, columns)
-    };
-    let card = Vec2::new(
-        share(room.width(), along, 36.0).min(230.0),
-        share(room.height(), across, 34.0).min(116.0),
-    );
-
-    let mut buttons: Vec<(Button, Rect)> = (0..ERAS.len())
-        .map(|era| {
-            let siblings: Vec<usize> = (0..ERAS.len())
-                .filter(|&other| depths[other] == depths[era])
-                .collect();
-            let place = siblings.iter().position(|&other| other == era).unwrap_or(0);
-            let part = |i: usize, count: usize| (i as f32 + 0.5) / count as f32;
-            let time = part(depths[era], columns);
-            let branch = part(place, siblings.len());
-            let at = if wide {
-                Vec2::new(time, branch)
-            } else {
-                Vec2::new(branch, time)
-            };
-            let centre = Vec2::new(
-                room.min.x + room.width() * at.x,
-                room.max.y - room.height() * at.y,
-            );
-            (Button::Era(era), Rect::from_center_size(centre, card))
-        })
-        .collect();
-    let settings = rect(page.x / 2.0 - PAD - 130.0, bottom + 36.0, 130.0, 36.0);
-    buttons.push((Button::Settings, settings));
-    if book.can_go_back() {
-        let back = rect(-page.x / 2.0 + PAD, bottom + 36.0, 170.0, 36.0);
-        buttons.push((Button::Eras, back));
-    }
-    buttons
-}
-
-/// The era to choose when an arrow key is pressed: the nearest one in that direction.
-pub fn era_towards(layout: &Layout, from: usize, direction: Vec2) -> usize {
-    let place = |era| layout.button(Button::Era(era)).map(|rect| rect.center());
-    let Some(start) = place(from) else {
-        return from;
-    };
-    (0..ERAS.len())
-        .filter_map(|era| Some((era, place(era)? - start)))
-        .filter(|(_, way)| way.dot(direction) > 1.0)
-        // Straight ahead is better than off to the side.
-        .min_by(|(_, a), (_, b)| {
-            let cost = |way: &Vec2| way.dot(direction) + 2.0 * way.perp_dot(direction).abs();
-            cost(a).total_cmp(&cost(b))
-        })
-        .map_or(from, |(era, _)| era)
-}
-
 /// Zooms while keeping `focus` in the same place on the page.
 pub fn zoom_to(book: &mut Book, area: Vec2, zoom: f32, focus: Option<(usize, usize)>) {
     let before = Layout::new(book, area);
@@ -584,6 +631,7 @@ pub fn zoom_to(book: &mut Book, area: Vec2, zoom: f32, focus: Option<(usize, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eras::ERAS;
 
     /// From the smallest allowed window to 4K, ultrawide and portrait.
     const WINDOWS: [Vec2; 10] = [
@@ -624,15 +672,17 @@ mod tests {
                     .map(|(b, r)| (format!("{b:?}"), *r))
                     .collect();
                 parts.push(("puzzle".into(), layout.puzzle_area));
-                parts.push(("words".into(), layout.words));
-                let controls = if layout.controls_stacked {
-                    Rect::from_center_size(layout.controls, Vec2::new(PANEL, 72.0))
-                } else {
-                    Rect::from_center_size(layout.controls, Vec2::new(560.0, 20.0))
-                };
-                parts.push(("controls".into(), controls));
-                let title = Rect::from_center_size(layout.title, Vec2::new(PANEL, 36.0));
+                assert_eq!(layout.tip.is_some(), book.has_lesson());
+                if let Some(tip) = &layout.tip {
+                    parts.push(("tip".into(), tip.rect));
+                }
+                for (i, rule) in layout.rules.iter().enumerate() {
+                    parts.push((format!("rule {i}"), *rule));
+                }
+                let title = Rect::from_center_size(layout.title, Vec2::new(228.0, 36.0));
                 parts.push(("title".into(), title));
+                let below = rect(-160.0, title.min.y - 2.0, 320.0, 22.0);
+                parts.push(("page, time and moves".into(), below));
 
                 let context = format!("page {page}, tracing {tracing}, window {window}");
                 for (i, (name, part)) in parts.iter().enumerate() {
@@ -653,56 +703,193 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_fits_at_any_size() {
+    fn panels_and_the_menu_fit_at_any_size() {
+        let panels = [Panel::Settings, Panel::Help, Panel::Details, Panel::Restart];
         for window in WINDOWS {
-            for visited in [false, true] {
-                let mut book = Book::history();
-                if visited {
-                    book.enter_era(0);
-                    book.show_tree();
+            let area = area_for_window(window);
+            // The page with the longest bar, and so the menu furthest to the left.
+            let mut book = Book::history();
+            book.open_page(Book::history().total_pages() - 1);
+            let paper = Rect::from_center_size(Vec2::ZERO, Layout::new(&book, area).page);
+            for panel in panels {
+                book.show_panel(Some(panel));
+                let layout = Layout::new(&book, area);
+                let sheet = layout.panel.unwrap();
+                assert!(paper.contains(sheet.min) && paper.contains(sheet.max));
+                for (i, (_, part)) in layout.buttons.iter().enumerate() {
+                    assert!(sheet.contains(part.min) && sheet.contains(part.max));
+                    let others = &layout.buttons[i + 1..];
+                    assert!(others.iter().all(|(_, other)| !overlap(*part, *other)));
                 }
-                let layout = Layout::new(&book, area_for_window(window));
-                let paper = Rect::from_center_size(Vec2::ZERO, layout.page);
-                assert_eq!(layout.buttons.len(), ERAS.len() + 1 + usize::from(visited));
-                for (i, (button, part)) in layout.buttons.iter().enumerate() {
-                    let context = format!("{button:?}, window {window}");
-                    assert!(
-                        paper.contains(part.min) && paper.contains(part.max),
-                        "{context}"
-                    );
-                    if matches!(button, Button::Era(_)) {
-                        assert!(part.width() >= 160.0 && part.height() >= 96.0, "{context}");
-                    }
-                    for (other, rect) in &layout.buttons[i + 1..] {
-                        assert!(!overlap(*part, *rect), "{context} and {other:?}");
-                    }
+                assert!(layout.button(Button::Undo).is_none());
+            }
+            book.show_panel(None);
+            book.show_tip(true);
+            let tip = Layout::new(&book, area).tip.unwrap();
+            assert!(paper.contains(tip.rect.min) && paper.contains(tip.rect.max));
+            book.close_popups();
+            book.show_notes(true);
+            let layout = Layout::new(&book, area);
+            let menu = layout.menu.unwrap();
+            assert!(paper.contains(menu.min) && paper.contains(menu.max));
+            for button in [Button::Sign(0), Button::Sign(3), Button::ClearSigns] {
+                let rect = layout.button(button).unwrap();
+                assert!(menu.contains(rect.min) && menu.contains(rect.max));
+                assert_eq!(layout.button_at(rect.center()), Some(button));
+            }
+            let notes = layout.button(Button::Notes).unwrap();
+            assert!(!overlap(menu, notes));
+        }
+    }
+
+    #[test]
+    fn the_end_of_every_page_fits_at_any_size() {
+        for window in WINDOWS {
+            let area = area_for_window(window);
+            for page in 0..Book::history().total_pages() {
+                let mut book = Book::history();
+                book.open_page(page);
+                book.show_panel(Some(Panel::Finished));
+                let layout = Layout::new(&book, area);
+                let sheet = layout.panel.unwrap();
+                // Solving the page can add up to two lines about new chapters.
+                let taller = sheet.size() + Vec2::new(0.0, 2.0 * WORDS * 1.2);
+                assert!(taller.cmple(layout.page).all(), "page {page}, {window}");
+                let lines = text_lines(&book.story(), sheet.width() - 2.0 * STORY.x);
+                let end = sheet.max.y - STORY.y - lines as f32 * WORDS * 1.2;
+                assert_eq!(layout.buttons.len(), 2);
+                for (_, button) in &layout.buttons {
+                    assert!(sheet.contains(button.min) && sheet.contains(button.max));
+                    assert!(button.max.y < end, "page {page}, {window}");
                 }
             }
         }
     }
 
     #[test]
-    fn the_tree_stays_in_view_behind_the_settings() {
-        let mut book = Book::history();
-        let page = Vec2::new(1280.0, 800.0);
-        let cards = Layout::new(&book, page).era_cards;
-        assert_eq!(cards.len(), ERAS.len());
-        book.settings_open = true;
-        let layout = Layout::new(&book, page);
-        assert_eq!(layout.era_cards, cards);
-        // They can be seen but not clicked.
-        assert!(layout.button(Button::Era(0)).is_none());
+    fn the_tools_are_centred_under_the_puzzle_and_stay_there() {
+        let area = area_for_window(Vec2::new(1200.0, 800.0));
+        for page in 0..Book::history().total_pages() {
+            let mut book = Book::history();
+            book.open_page(page);
+            let before = Layout::new(&book, area);
+            let first = before.button(Button::Pencil(0)).unwrap().min.x;
+            let on_bar = |button| before.button(button).map(|rect| rect.max.x);
+            let last = on_bar(Button::ZoomIn).or(on_bar(Button::Restart)).unwrap();
+            let grid = before.grid.x + before.size().x / 2.0;
+            let away = (first + last) / 2.0 - grid;
+            assert!(away.abs() < 1.0, "page {page} is {away} away");
+            zoom_to(&mut book, area, before.largest_zoom, None);
+            assert_eq!(Layout::new(&book, area).buttons, before.buttons);
+        }
     }
 
     #[test]
-    fn arrows_walk_along_the_tree() {
-        let layout = Layout::new(&Book::history(), Vec2::new(1200.0, 800.0));
-        let go = |from, x, y| era_towards(&layout, from, Vec2::new(x, y));
-        assert_eq!(go(0, 1.0, 0.0), 1);
-        assert_eq!(go(0, -1.0, 0.0), 0);
-        assert!([2, 3].contains(&go(1, 1.0, 0.0)));
-        assert_eq!((go(2, 0.0, -1.0), go(3, 0.0, 1.0)), (3, 2));
-        assert_eq!(go(3, -1.0, 0.0), 1);
+    fn controls_keep_their_place_while_solving() {
+        let mut book = Book::history();
+        book.open_page(5);
+        for window in WINDOWS {
+            let area = area_for_window(window);
+            let before = Layout::new(&book, area);
+            book.board_mut()
+                .begin_stroke(0, 0, glyphs_core::Mark::Sign(0));
+            book.board_mut().fill_obvious_lines();
+            assert!(!book.offers_obvious_lines());
+            let after = Layout::new(&book, area);
+            assert_eq!(before.buttons, after.buttons);
+            assert_eq!(before.puzzle_area, after.puzzle_area);
+            book.start_again();
+        }
+    }
+
+    #[test]
+    fn the_shelf_and_the_books_fit_at_any_size() {
+        for window in WINDOWS {
+            // The shelf before and after visiting a page, then every chapter, locked and open.
+            for state in 0..2 + 2 * ERAS.len() {
+                let mut book = Book::history();
+                if state > 0 {
+                    book.enter_era(0);
+                    book.go_back();
+                }
+                if state == 1 {
+                    book.go_back();
+                }
+                if state >= 2 + ERAS.len() {
+                    (0..book.total_pages()).for_each(|page| book.open_page(page));
+                    book.go_back();
+                }
+                if state >= 2 {
+                    book.choose_era((state - 2) % ERAS.len());
+                }
+                let layout = Layout::new(&book, area_for_window(window));
+                let paper = Rect::from_center_size(Vec2::ZERO, layout.page);
+                let library = &layout.library;
+                let mut parts: Vec<(String, Rect)> = layout
+                    .buttons
+                    .iter()
+                    .map(|(button, rect)| (format!("{button:?}"), *rect))
+                    .collect();
+                parts.push(("about".into(), library.about));
+                if state < 2 {
+                    parts.extend(library.planks.iter().map(|b| ("plank".into(), *b)));
+                    let title = rect(-150.0, layout.page.y / 2.0 - 24.0, 300.0, 60.0);
+                    parts.push(("title".into(), title));
+                } else {
+                    parts.push(("chapter".into(), library.chapter));
+                    parts.push(("story".into(), library.story));
+                    parts.extend(library.emblem.map(|e| ("emblem".into(), e)));
+                    for sheet in &library.sheets {
+                        let at = Vec2::new(sheet.center().x, sheet.max.y - 36.0);
+                        let title = Rect::from_center_size(at, Vec2::new(160.0, 24.0));
+                        parts.push(("title".into(), title));
+                    }
+                }
+                let context = format!("state {state}, window {window}");
+                for (i, (name, part)) in parts.iter().enumerate() {
+                    assert!(
+                        paper.contains(part.min) && paper.contains(part.max),
+                        "{name}: {context}"
+                    );
+                    for (other, rect) in &parts[i + 1..] {
+                        assert!(!overlap(*part, *rect), "{name} and {other}: {context}");
+                    }
+                }
+                for (button, part) in &layout.buttons {
+                    let least = match button {
+                        Button::Volume(_) => 95.0,
+                        Button::Page(_) => 44.0,
+                        _ => 36.0,
+                    };
+                    assert!(part.width() >= least, "{button:?} {part:?}: {context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_shelf_stays_in_view_behind_the_settings() {
+        let mut book = Book::history();
+        let page = Vec2::new(1280.0, 800.0);
+        let before = Layout::new(&book, page).buttons;
+        book.show_panel(Some(Panel::Settings));
+        let layout = Layout::new(&book, page);
+        // Books can be seen but not clicked.
+        assert_eq!(layout.covered, before);
+        assert!(layout.button(Button::Volume(0)).is_none());
+    }
+
+    #[test]
+    fn arrows_walk_along_the_shelf() {
+        let mut book = Book::history();
+        let wide = Vec2::new(1168.0, 768.0);
+        assert_eq!(volume_towards(&book, wide, Vec2::X), 1);
+        assert_eq!(volume_towards(&book, wide, Vec2::NEG_X), 0);
+        book.choose_volume(4);
+        assert_eq!(volume_towards(&book, wide, Vec2::X), 4);
+        // In a tall window there are two rows.
+        let tall = Vec2::new(608.0, 968.0);
+        assert!(volume_towards(&book, tall, Vec2::Y) < 3);
     }
 
     #[test]
