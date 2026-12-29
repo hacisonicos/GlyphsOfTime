@@ -327,7 +327,7 @@ impl Artist<'_, '_, '_> {
             } else {
                 (Vec2::new(0.0, -step * 0.58), Vec2::new(length, 3.0))
             };
-            self.shape(RED_PENCIL, middle + offset, size, STRIKE, 0.03);
+            self.shape(RED_PENCIL, middle + offset, size, STRIKE, lean(clue.len()));
         }
     }
 
@@ -739,6 +739,12 @@ impl Artist<'_, '_, '_> {
     }
 }
 
+/// How far the pencil line along a clue is turned. Long lines are straighter, so that they do not
+/// reach the clue next to them.
+fn lean(numbers: usize) -> f32 {
+    (0.1 / numbers.max(1) as f32).min(0.03)
+}
+
 /// A steady "random" number from -1 to 1, so each mark looks hand-drawn but never flickers.
 fn wobble(x: usize, y: usize, salt: usize) -> f32 {
     let mixed = (x * 73 + y * 151 + salt * 283 + 17).wrapping_mul(2_654_435_761) >> 8;
@@ -777,5 +783,18 @@ pub fn move_highlight(
             ),
         };
         *transform = Transform::from_translation(at.extend(ON_PAPER)).with_scale(size.extend(1.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pencil_lines_stay_beside_their_own_clue() {
+        for numbers in 0..=30 {
+            let sideways = lean(numbers).sin() * numbers as f32;
+            assert!(lean(numbers) > 0.0 && sideways <= 0.101, "{numbers}");
+        }
     }
 }
