@@ -260,10 +260,14 @@ impl Layout {
         // A little slack, so rounding never hides the last row at zoom 1.
         let fit = ((room.size() - space) / cell + 0.01).floor().max(Vec2::ONE);
         let shown = (width.min(fit.x as usize), height.min(fit.y as usize));
-        let first = (
-            view.first.0.min(width - shown.0),
-            view.first.1.min(height - shown.1),
-        );
+        // A symmetrical page opens with its fold in view.
+        let start = if puzzle.mirrored {
+            (width - shown.0) / 2
+        } else {
+            0
+        };
+        let first = view.first.unwrap_or((start, 0));
+        let first = (first.0.min(width - shown.0), first.1.min(height - shown.1));
 
         let size = space + Vec2::new(shown.0 as f32, shown.1 as f32) * cell;
         let corner = Vec2::new(
@@ -782,6 +786,28 @@ mod tests {
         zoom_to(&mut book, area, 99.0, Some((0, 0)));
         book.look_from((0, 0));
         assert!(Layout::new(&book, area).fold().is_empty());
+    }
+
+    #[test]
+    fn symmetrical_pages_open_at_their_fold() {
+        for window in WINDOWS {
+            let area = area_for_window(window);
+            for page in 0..Book::history().total_pages() {
+                let mut book = Book::history();
+                book.open_page(page);
+                let layout = Layout::new(&book, area);
+                if !book.puzzle().mirrored {
+                    assert_eq!(layout.first, (0, 0));
+                    continue;
+                }
+                assert!(!layout.fold().is_empty(), "page {page}, window {window}");
+                let right = layout.width - layout.first.0 - layout.shown.0;
+                assert!(right.abs_diff(layout.first.0) <= 1);
+                // The view does not jump back when the player looks at the left edge.
+                book.look_from((0, 0));
+                assert_eq!(Layout::new(&book, area).first, (0, 0));
+            }
+        }
     }
 
     #[test]

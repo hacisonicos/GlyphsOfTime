@@ -152,6 +152,17 @@ fn script() -> Vec<Step> {
             }));
             steps.push(Key(KeyCode::KeyZ, "z"));
         }
+        if special == 208 {
+            steps.push(Resize(640.0, 560.0));
+            steps.push(Picture("29-fold-smallest"));
+            steps.push(Resize(1200.0, 800.0));
+            // The first row starts with a gap, and column 1 is empty at the top.
+            steps.extend(drag(left, (0, 0), (0, 0)));
+            steps.extend(drag(left, (3, 1), (3, 1)));
+            steps.push(Picture("29-red-marks"));
+            steps.push(Key(KeyCode::KeyZ, "z"));
+            steps.push(Key(KeyCode::KeyZ, "z"));
+        }
         if special == 203 {
             steps.push(Picture("28-fold"));
         }
@@ -237,7 +248,7 @@ fn script() -> Vec<Step> {
                 steps.extend((0..3).map(|_| Click(Button::ZoomIn)));
                 steps.push(Map(25, 5));
                 steps.push(Check("the map moves the view", |book| {
-                    book.view().first.0 > 5
+                    book.view().first.is_some_and(|first| first.0 > 5)
                 }));
             }
             _ => {}

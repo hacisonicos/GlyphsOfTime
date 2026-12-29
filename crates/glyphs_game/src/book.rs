@@ -38,8 +38,8 @@ const SAVE_HEADER: &str = "glyphs-of-time save 1";
 pub struct View {
     /// 1 shows the whole puzzle. `None` picks a comfortable size.
     pub zoom: Option<f32>,
-    /// The first column and row shown.
-    pub first: (usize, usize),
+    /// The first column and row shown. `None` until the player looks around.
+    pub first: Option<(usize, usize)>,
 }
 
 struct PageState {
@@ -306,14 +306,14 @@ impl Book {
     pub fn set_zoom(&mut self, zoom: f32, first: (usize, usize)) {
         self.pages[self.open].view = View {
             zoom: Some(zoom),
-            first,
+            first: Some(first),
         };
         self.seen.zoomed = true;
     }
 
     /// Shows another part of the page.
     pub fn look_from(&mut self, first: (usize, usize)) {
-        self.pages[self.open].view.first = first;
+        self.pages[self.open].view.first = Some(first);
         self.seen.looked_around = true;
     }
 
