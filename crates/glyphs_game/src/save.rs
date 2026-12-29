@@ -57,6 +57,22 @@ struct SaveFile {
     folder: PathBuf,
     /// What the file is known to contain, to avoid writing the same thing again.
     written: String,
+    /// What it should contain if the game closes now. This is newer when only time has passed.
+    latest: String,
+    /// The time on the page in `latest`, in seconds.
+    seconds: u64,
+}
+
+/// Saves the last seconds of thinking when the game closes. Quitting from the menu on a Mac gives
+/// no other sign than this.
+impl Drop for SaveFile {
+    fn drop(&mut self) {
+        if self.latest != self.written
+            && let Err(error) = write(&self.folder, &self.latest)
+        {
+            warn!("the game could not be saved: {error}");
+        }
+    }
 }
 
 impl Plugin for SavePlugin {
@@ -74,13 +90,16 @@ impl Plugin for SavePlugin {
             return;
         }
         let written = book.save();
-        app.insert_resource(SaveFile { folder, written })
-            .add_systems(
-                Update,
-                save.after(input::advance_lesson)
-                    .before(page::redraw)
-                    .run_if(resource_changed::<Book>),
-            );
+        let file = SaveFile {
+            folder,
+            latest: written.clone(),
+            written,
+            seconds: book.time().as_secs(),
+        };
+        app.insert_resource(file).add_systems(
+            Update,
+            save.after(input::advance_lesson).before(page::redraw),
+        );
     }
 }
 
@@ -134,18 +153,21 @@ fn open_saved(book: &mut Book, folder: &Path) -> io::Result<()> {
 }
 
 fn save(mut book: ResMut<Book>, mut file: ResMut<SaveFile>) {
-    if book.board().is_drawing() {
+    let seconds = book.time().as_secs();
+    if !book.is_changed() && seconds == file.seconds || book.board().is_drawing() {
         return;
     }
-    let text = book.save();
-    if text == file.written {
+    file.seconds = seconds;
+    file.latest = book.save();
+    // Time alone is not worth writing every second.
+    if !book.is_changed() || file.latest == file.written {
         return;
     }
-    let result = write(&file.folder, &text);
+    let result = write(&file.folder, &file.latest);
     if let Err(error) = &result {
         warn!("the game could not be saved: {error}");
     } else {
-        file.written = text;
+        file.written = file.latest.clone();
     }
     if book.save_failed != result.is_err() {
         book.save_failed = result.is_err();
@@ -224,6 +246,22 @@ mod tests {
         assert_eq!(cell(&app, 0), Cell::Filled(0));
         assert_eq!(cell(&app, 1), Cell::Filled(0));
         assert_eq!(cell(&app, 2), Cell::Empty);
+    }
+
+    #[test]
+    fn the_last_seconds_are_saved_when_the_game_closes() {
+        let folder = Folder::new("closing");
+        let mut app = folder.game();
+        fill(&mut app, 0);
+        let mut book = app.world_mut().resource_mut::<Book>();
+        let spent = std::time::Duration::from_secs(12);
+        assert!(!book.bypass_change_detection().spend(spent));
+        app.update();
+        assert!(folder.read(FILE).contains("seconds 0"), "not every second");
+        // Bevy does this when the window closes or the player quits.
+        app.world_mut().clear_all();
+        assert!(folder.read(FILE).contains("seconds 12"));
+        assert_eq!(cell(&folder.game(), 0), Cell::Filled(0));
     }
 
     #[test]

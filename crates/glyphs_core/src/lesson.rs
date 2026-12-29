@@ -22,6 +22,8 @@ pub enum Goal {
     LookAround,
     /// Lay tracing paper on the page.
     Trace,
+    /// Put a sign on the page.
+    Sign,
     /// Solve the rest of the page.
     Finish,
 }
@@ -50,6 +52,7 @@ pub(crate) fn parse_step(text: &str, picture: &[Vec<Cell>]) -> Option<Step> {
         ["finish"] => Goal::Finish,
         ["zoom"] => Goal::Zoom,
         ["trace"] => Goal::Trace,
+        ["sign"] => Goal::Sign,
         ["look", "around"] => Goal::LookAround,
         ["pencil", number] => Goal::Pencil(number.parse::<u8>().ok()?.checked_sub(1)?),
         [action, kind, number, ref rest @ ..] => {
@@ -122,6 +125,7 @@ mod tests {
     #[test]
     fn reads_goals() {
         assert_eq!(goal("finish"), Some(Goal::Finish));
+        assert_eq!(goal("sign"), Some(Goal::Sign));
         assert_eq!(goal("pencil 2"), Some(Goal::Pencil(1)));
         assert_eq!(
             goal("fill row 1"),

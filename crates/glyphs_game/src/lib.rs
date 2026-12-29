@@ -1,22 +1,36 @@
 //! Glyphs of Time, the game.
 
+use std::time::Duration;
+
 use bevy::{
-    camera::ScalingMode, prelude::*, window::WindowResizeConstraints, winit::WinitSettings,
+    camera::ScalingMode,
+    prelude::*,
+    time::Real,
+    window::WindowResizeConstraints,
+    winit::{UpdateMode, WinitSettings},
 };
 
 pub mod book;
 pub mod eras;
+mod icons;
 mod input;
 pub mod layout;
 mod page;
 mod save;
+pub mod shelf;
+mod turn;
 
 pub use book::Book;
 pub use save::SavePlugin;
+pub use turn::Turn;
 
 /// The cell under the mouse or the keyboard cursor.
 #[derive(Resource, Default, PartialEq)]
 pub struct Pointer(pub Option<(usize, usize)>);
+
+/// The button under the mouse.
+#[derive(Resource, Default, PartialEq)]
+pub struct Hover(pub Option<layout::Button>);
 
 /// The size of the drawing area, which follows the window.
 #[derive(Resource, PartialEq)]
@@ -42,25 +56,39 @@ pub fn app() -> App {
         }),
         ..default()
     }))
-    // Nothing moves on its own, so only redraw when the player does something.
-    .insert_resource(WinitSettings::desktop_app())
-    .insert_resource(ClearColor(page::DESK))
+    // Only the clock moves on its own, so wake up for that and when the player does something.
+    .insert_resource(WinitSettings {
+        focused_mode: UpdateMode::reactive(Duration::from_secs(1)),
+        ..WinitSettings::desktop_app()
+    })
+    .insert_resource(ClearColor(shelf::SHELF.desk))
     .insert_resource(Book::history())
     .insert_resource(Area(layout::area_for_window(size)))
+    .init_resource::<shelf::Fonts>()
     .init_resource::<Pointer>()
+    .init_resource::<Hover>()
+    .init_resource::<Turn>()
     .init_resource::<input::Hand>()
     .add_systems(Startup, spawn_camera)
     .add_systems(
         Update,
         (
             fit_window,
+            turn::hurry,
             input::release_mouse,
             input::mouse,
             input::scroll,
             input::keyboard,
             input::advance_lesson,
-            page::redraw.run_if(resource_changed::<Book>.or_else(resource_changed::<Area>)),
+            keep_time,
+            // Not `or_else`, which would notice a new size too late if the book changed as well.
+            page::redraw.run_if(resource_changed::<Book>.or_eager(resource_changed::<Area>)),
+            turn::begin,
+            turn::animate,
+            turn::reorder,
             page::move_highlight,
+            page::update_clock,
+            page::show_name,
         )
             .chain(),
     );
@@ -77,6 +105,19 @@ pub fn app() -> App {
 fn spawn_camera(mut commands: Commands, area: Res<Area>) {
     commands.spawn((Camera2d, projection(area.0)));
     page::spawn_highlights(&mut commands);
+}
+
+/// Counts time while the player is looking at the page.
+fn keep_time(time: Res<Time<Real>>, window: Single<&Window>, mut book: ResMut<Book>) {
+    if !window.focused {
+        return;
+    }
+    // After a break, such as a sleeping computer, the time since the last update is not play.
+    let time = time.delta().min(Duration::from_secs(2));
+    // Marking the book as changed also saves it, which is not needed every second.
+    if book.bypass_change_detection().spend(time) {
+        book.set_changed();
+    }
 }
 
 fn projection(area: Vec2) -> Projection {

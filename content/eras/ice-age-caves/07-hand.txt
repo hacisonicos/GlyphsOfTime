@@ -1,6 +1,6 @@
 name: Hand
 note: People pressed painted hands to cave walls, or blew paint around them.
-step: trace | Bigger pages are easier when you can test an idea. Press T, or click Trace, to lay tracing paper on the page.
+step: trace | Bigger pages are easier when you can test an idea. Press T, or click the framed button, to lay tracing paper on the page.
 step: finish | Now try a guess. If a clue turns red, discard the paper and your page is as it was. If the idea works, keep it.
 
 ......##.......

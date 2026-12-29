@@ -1,6 +1,6 @@
 # Glyphs of Time
 
-A single-player nonogram game in which players explore a branching tree of history.
+A single-player nonogram game in which players explore history book by book.
 
 ## Folders
 
@@ -16,12 +16,12 @@ A single-player nonogram game in which players explore a branching tree of histo
 
 `cargo run` builds have these shortcuts. Release builds (`cargo run --release`) do not contain them.
 
-| Keys | On a page | On the tree |
+| Keys | On a page | In a book or on the shelf |
 | --- | --- | --- |
-| Ctrl+Shift+1 | Solve it | Solve every page of the chosen era |
+| Ctrl+Shift+1 | Solve it | Solve every page of the chosen chapter or book |
 | Ctrl+Shift+2 | Solve all but the last cell | |
 | Ctrl+Shift+3 | Open all eras, or lock them again | The same |
-| Ctrl+Shift+4 | Clear it | Clear every page of the chosen era |
+| Ctrl+Shift+4 | Clear it | Clear every page of the chosen chapter or book |
 
 Solved and cleared pages are saved like real play. Opening all eras is not saved.
 
@@ -31,9 +31,11 @@ A puzzle is a text file: header lines, a blank line, then the picture. A line su
 `find: row 3 cells 2,5` gives the player those cells from the start. The line
 `symmetry: left-right` tells the player, and the checker, that the two halves of the picture match.
 
-The tree is the list of eras in `crates/glyphs_game/src/eras.rs`. Each era names the eras that lead
-to it and its pages. Solving about 60% of an era opens the ones after it, and they stay open if
-pages are added later. Never change an era's id or the name of its pages after release, because
+Each age is a book, and its eras are the chapters. The books are in
+`crates/glyphs_game/src/shelf.rs`, with their colours, border, cover picture, and the stone or
+scroll that shows the `note:` of a solved page. The eras are in `crates/glyphs_game/src/eras.rs`.
+Each one names its book, the eras that lead to it and its pages. Solving about 60% of an era opens
+the ones after it, and they stay open if pages are added later. Never change an era's id or the name of its pages after release, because
 saved games use them.
 
 ## Commands
