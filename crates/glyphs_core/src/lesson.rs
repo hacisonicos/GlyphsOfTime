@@ -97,7 +97,7 @@ pub(crate) fn parse_step(text: &str, picture: &[Vec<Cell>]) -> Option<Step> {
 }
 
 /// Reads `2-4,6` as the positions 1, 2, 3 and 5, counting from 0.
-fn parse_ranges(text: &str) -> Option<Vec<usize>> {
+pub(crate) fn parse_ranges(text: &str) -> Option<Vec<usize>> {
     let mut places = Vec::new();
     for range in text.split(',') {
         let (from, to) = range.split_once('-').unwrap_or((range, range));

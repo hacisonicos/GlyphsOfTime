@@ -1,0 +1,15 @@
+name: Wheat
+note: Early farmers saved the best grain to sow the next year.
+step: finish | The framed cells are finds. They are already in the right place, like objects at a dig, and cannot be erased. Use them to get started.
+find: row 3 cells 2
+find: row 5 cells 5
+
+....#....
+...###...
+.#..#..#.
+.##.#.##.
+..#####..
+.#..#..#.
+.##.#.##.
+..#####..
+....#....

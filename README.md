@@ -12,6 +12,29 @@ A single-player nonogram game in which players explore a branching tree of histo
 | `content/eras` | Eras, puzzles and glyph notes |
 | `assets` | Fonts, images and audio, with credits |
 
+## Cheats for testing
+
+`cargo run` builds have these shortcuts. Release builds (`cargo run --release`) do not contain them.
+
+| Keys | On a page | On the tree |
+| --- | --- | --- |
+| Ctrl+Shift+1 | Solve it | Solve every page of the chosen era |
+| Ctrl+Shift+2 | Solve all but the last cell | |
+| Ctrl+Shift+3 | Open all eras, or lock them again | The same |
+| Ctrl+Shift+4 | Clear it | Clear every page of the chosen era |
+
+Solved and cleared pages are saved like real play. Opening all eras is not saved.
+
+## Adding puzzles and eras
+
+A puzzle is a text file: header lines, a blank line, then the picture. A line such as
+`find: row 3 cells 2,5` gives the player those cells from the start.
+
+The tree is the list of eras in `crates/glyphs_game/src/eras.rs`. Each era names the eras that lead
+to it and its pages. Solving about 60% of an era opens the ones after it, and they stay open if
+pages are added later. Never change an era's id or the name of its pages after release, because
+saved games use them.
+
 ## Commands
 
 Requires Rust 1.97.1, which `rust-toolchain.toml` selects.

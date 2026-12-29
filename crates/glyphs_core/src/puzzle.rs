@@ -3,7 +3,7 @@
 use std::{error::Error, fmt};
 
 use crate::{
-    lesson::{Goal, Step, parse_step},
+    lesson::{Goal, Step, parse_ranges, parse_step},
     line::{Block, Cell, Colour, blocks},
 };
 
@@ -25,6 +25,8 @@ pub struct Puzzle {
     /// Guided steps, for the pages that teach something.
     pub steps: Vec<Step>,
     pub colours: Vec<Pencil>,
+    /// Cells that are filled in from the start: column, row and colour.
+    pub finds: Vec<(usize, usize, Colour)>,
     pub row_clues: Vec<Vec<Block>>,
     pub column_clues: Vec<Vec<Block>>,
 }
@@ -37,6 +39,7 @@ pub enum PuzzleError {
     TooManyColours,
     UnusedColour(String),
     BadStep(String),
+    BadFind(String),
     EmptyPicture,
     UnevenRow { row: usize },
     UnknownSymbol { row: usize, symbol: char },
@@ -55,6 +58,10 @@ impl fmt::Display for PuzzleError {
             Self::TooManyColours => write!(f, "a puzzle can have at most {MAX_COLOURS} colours"),
             Self::UnusedColour(name) => write!(f, "the picture never uses the colour {name}"),
             Self::BadStep(step) => write!(f, "this step does not work here: {step}"),
+            Self::BadFind(find) => write!(
+                f,
+                "bad find {find:?}; write filled cells, such as `row 3 cells 2,5`"
+            ),
             Self::EmptyPicture => write!(f, "the puzzle has no picture"),
             Self::UnevenRow { row } => write!(f, "picture row {row} has a different length"),
             Self::UnknownSymbol { row, symbol } => {
@@ -72,13 +79,15 @@ impl Error for PuzzleError {}
 impl Puzzle {
     /// Reads header lines, a blank line, then the picture.
     ///
-    /// Headers are `name:`, and optionally `note:`, `step:` lines (see `parse_step`) and one `colour:` line per colour
-    /// (symbol, name, hex value). In the picture `.` is blank and every other symbol is a colour.
+    /// Headers are `name:`, and optionally `note:`, `step:` lines (see `parse_step`), `find:` lines with
+    /// cells that are filled in from the start, and one `colour:` line per colour (symbol, name,
+    /// hex value). In the picture `.` is blank and every other symbol is a colour.
     /// Without `colour:` lines the puzzle is black and white, drawn with `#`.
     pub fn parse(text: &str) -> Result<Self, PuzzleError> {
         let mut lines = text.lines().map(str::trim_end);
         let (mut name, mut note) = (String::new(), String::new());
         let mut steps = Vec::new();
+        let mut finds = Vec::new();
         let mut symbols = Vec::new();
         let mut colours = Vec::new();
         for line in lines.by_ref().take_while(|line| !line.is_empty()) {
@@ -86,6 +95,7 @@ impl Puzzle {
                 Some(("name", value)) => name = value.trim().into(),
                 Some(("note", value)) => note = value.trim().into(),
                 Some(("step", value)) => steps.push(value.trim()),
+                Some(("find", value)) => finds.push(value.trim()),
                 Some(("colour", value)) => {
                     let (symbol, pencil) = parse_colour(value)
                         .filter(|(symbol, _)| !symbols.contains(symbol))
@@ -153,11 +163,18 @@ impl Puzzle {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        let finds = finds
+            .into_iter()
+            .map(|find| parse_find(find, &picture).ok_or_else(|| PuzzleError::BadFind(find.into())))
+            .collect::<Result<Vec<_>, _>>()?
+            .concat();
+
         Ok(Self {
             name,
             note,
             steps,
             colours,
+            finds,
             row_clues: picture.iter().map(|row| blocks(row)).collect(),
             column_clues: (0..width)
                 .map(|x| blocks(&picture.iter().map(|row| row[x]).collect::<Vec<_>>()))
@@ -172,6 +189,24 @@ impl Puzzle {
     pub fn height(&self) -> usize {
         self.row_clues.len()
     }
+}
+
+/// Reads cells such as `row 3 cells 2,5`, which must be filled in the picture.
+fn parse_find(text: &str, picture: &[Vec<Cell>]) -> Option<Vec<(usize, usize, Colour)>> {
+    let [_, row, _, cells] = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
+        .filter(|words: &[&str; 4]| words[0] == "row" && words[2] == "cells")?;
+    let y = row.parse::<usize>().ok()?.checked_sub(1)?;
+    parse_ranges(cells)?
+        .into_iter()
+        .map(|x| match picture.get(y)?.get(x)? {
+            Cell::Filled(colour) => Some((x, y, *colour)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Reads a symbol, a name and a hex value, such as `r red a63a22`.
@@ -284,5 +319,23 @@ mod tests {
             error("name: A\nstep: pencil 2 | Red.\n\n#\n"),
             PuzzleError::BadStep("pencil 2 | Red.".into())
         );
+    }
+
+    #[test]
+    fn reads_finds_and_rejects_blank_ones() {
+        let parse = |find: &str| Puzzle::parse(&format!("name: T\nfind: {find}\n\n##.\n.#.\n"));
+        assert_eq!(
+            parse("row 1 cells 1-2").unwrap().finds,
+            [(0, 0, 0), (1, 0, 0)]
+        );
+        for bad in [
+            "row 1 cells 3",
+            "row 3 cells 1",
+            "row 0 cells 1",
+            "cells 1",
+            "row 1 cells 9",
+        ] {
+            assert_eq!(parse(bad), Err(PuzzleError::BadFind(bad.into())));
+        }
     }
 }

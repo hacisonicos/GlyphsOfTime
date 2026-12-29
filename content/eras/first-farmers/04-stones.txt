@@ -1,0 +1,20 @@
+name: Standing stones
+note: Some farming peoples raised huge stones, often in lines or circles.
+colour: s stone 5c5850
+colour: g grass 4a6b2f
+find: row 6 cells 10
+find: row 12 cells 4,7,13,19
+
+....................
+.ssssssss..sssssss..
+.ssssssss..sssssss..
+..ss..ss....ss.ss...
+..ss..ss....ss.ss...
+..ss..ss.s..ss.ss...
+..ss..ss.ss.ss.ss.s.
+..ss..ss.ss.ss.ss.ss
+.sss..ss.ss.ss.sssss
+gg.gg.gggg.ggg.gg.gg
+.g......g......g....
+...g..g.....g.....g.
+g....g....g......g..
