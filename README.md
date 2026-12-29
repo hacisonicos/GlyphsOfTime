@@ -50,7 +50,9 @@ cargo run -p glyphs_game
 cargo test --workspace
 ```
 
-The game saves after every move, in `progress.txt`:
+The main menu has room for three saved games: `progress.txt`, `progress-2.txt` and
+`progress-3.txt`. They are saved after every move. The one opened last is the one to continue with.
+All games share the settings in `settings.txt`.
 
 | System | Folder |
 | --- | --- |
@@ -60,7 +62,7 @@ The game saves after every move, in `progress.txt`:
 
 Only one copy of the game can be open at a time.
 
-To start over, close the game and delete that file.
+To start over, choose New game on the main menu. Load game is where saved games can be erased.
 
 Check that every puzzle has one solution and needs no guessing:
 

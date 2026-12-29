@@ -3,7 +3,7 @@
 use bevy::prelude::*;
 use glyphs_core::Cell;
 
-use super::{Artist, LINE, MARK, ON_PAPER, Part, TEXT, wobble};
+use super::{Artist, LINE, MARK, ON_PAPER, Part, TEXT, menu::NAME, wobble};
 use crate::{
     eras::ERAS,
     layout::{Button, LIFT, WORDS, spread, volume_place},
@@ -12,7 +12,7 @@ use crate::{
 
 /// Above everything on the shelf.
 const GAP: f32 = 7.0;
-const WALL: Color = Color::srgb(0.22, 0.16, 0.125);
+pub(super) const WALL: Color = Color::srgb(0.22, 0.16, 0.125);
 
 impl Artist<'_, '_, '_> {
     /// All the places of buttons, also when a panel lies over them.
@@ -31,7 +31,8 @@ impl Artist<'_, '_, '_> {
         let look = self.look;
         self.shape(WALL, Vec2::ZERO, page, 0.1, 0.0);
         let top = page.y / 2.0 - 42.0;
-        self.text("Glyphs of Time", 32.0, look.trim, Vec2::new(0.0, top));
+        let at = Vec2::new(0.0, top);
+        self.title("Glyphs of Time", 30.0, look.trim, at, &NAME);
         let (line, ink) = if book.save_failed {
             ("Your progress is not saved!", Color::srgb(1.0, 0.5, 0.42))
         } else {
@@ -58,7 +59,7 @@ impl Artist<'_, '_, '_> {
         self.part = Part::Cover;
         self.volume(volume, sheet, false);
         self.part = Part::Gap;
-        let mut place = volume_place(self.book, self.layout.page, volume);
+        let mut place = volume_place(self.layout.page, volume);
         place.max.y += LIFT + 5.0;
         place.min.x -= 5.0;
         place.max.x += 5.0;
@@ -123,7 +124,7 @@ impl Artist<'_, '_, '_> {
         }
     }
 
-    fn emblem(&mut self, volume: usize, area: Rect, ink: Color) {
+    pub(super) fn emblem(&mut self, volume: usize, area: Rect, ink: Color) {
         let rows = VOLUMES[volume].emblem;
         let dot = area.width() / rows.len() as f32;
         for (y, row) in rows.iter().enumerate() {

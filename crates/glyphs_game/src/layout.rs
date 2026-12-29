@@ -5,12 +5,14 @@ use glyphs_core::{Colour, SIGNS, Sign};
 
 use crate::{
     Book,
-    book::{ObviousLines, Panel},
+    book::{ObviousLines, Panel, Screen},
 };
 
 mod library;
+mod menu;
 
 pub use library::{LIFT, Library, chapter_beside, spread, volume_place, volume_towards};
+pub use menu::choice_towards;
 
 const DESK_MARGIN: f32 = 16.0;
 const PAD: f32 = 20.0;
@@ -73,7 +75,7 @@ pub enum Button {
     Progress,
     /// Whether pages turn, or change at once.
     Turning,
-    /// Goes from the page to its book, from there to the shelf, and back to the page.
+    /// Goes from the page to its book, from there to the shelf, and then to the main menu.
     Eras,
     /// A book on the shelf.
     Volume(usize),
@@ -83,6 +85,20 @@ pub enum Button {
     Page(usize),
     /// Opens the chosen page.
     Play,
+    /// Goes on with the game that was played last.
+    Continue,
+    NewGame,
+    /// Shows the saved games.
+    LoadGame,
+    Credits,
+    /// A saved game, or a place for a new one.
+    Slot(usize),
+    /// Asks whether to erase a saved game.
+    Erase(usize),
+    ConfirmErase,
+    /// Goes to the main menu.
+    Menu,
+    Quit,
 }
 
 /// The size of the drawing area. Text keeps a readable size in small windows and grows in
@@ -385,10 +401,11 @@ impl Layout {
         let mut covered = Vec::new();
         let panel = book.panel().map(|panel| {
             let size = match panel {
-                Panel::Settings => Vec2::new(540.0, 390.0),
+                Panel::Settings => Vec2::new(540.0, 356.0),
                 Panel::Help => Vec2::new(560.0, 440.0),
                 Panel::Details => Vec2::new(540.0, 340.0),
-                Panel::Restart => Vec2::new(440.0, 180.0),
+                Panel::Credits => Vec2::new(540.0, 400.0),
+                Panel::Restart | Panel::Erase(_) => Vec2::new(440.0, 180.0),
                 Panel::Finished => {
                     let lines = text_lines(&book.story(), FINISHED.x - 2.0 * STORY.x);
                     FINISHED + Vec2::new(0.0, lines as f32 * WORDS * 1.2)
@@ -397,21 +414,37 @@ impl Layout {
             let sheet = Rect::from_center_size(Vec2::ZERO, size);
             // Only the panel can be clicked while it is open.
             covered = std::mem::take(&mut buttons);
-            let row = |i: f32| rect(-240.0, 125.0 - i * 60.0, 480.0, 46.0);
+            let row = |i: f32| rect(-240.0, sheet.max.y - 66.0 - i * 52.0, 480.0, 46.0);
             let last = sheet.min.y + 58.0;
             buttons = match panel {
-                Panel::Settings => vec![
-                    (Button::AutoCross, row(0.0)),
-                    (Button::ObviousLines, row(1.0)),
-                    (Button::Progress, row(2.0)),
-                    (Button::Turning, row(3.0)),
-                    (Button::Close, row(4.0)),
-                ],
-                Panel::Help | Panel::Details => {
+                Panel::Settings => {
+                    let rows = [
+                        Button::AutoCross,
+                        Button::ObviousLines,
+                        Button::Progress,
+                        Button::Turning,
+                    ];
+                    let rows = rows.into_iter().enumerate();
+                    let mut places: Vec<_> =
+                        rows.map(|(i, button)| (button, row(i as f32))).collect();
+                    // On the main menu there is no button that leads there.
+                    if book.screen() == Screen::Menu {
+                        places.push((Button::Close, rect(-85.0, last, 170.0, 40.0)));
+                    } else {
+                        places.push((Button::Menu, rect(-180.0, last, 170.0, 40.0)));
+                        places.push((Button::Close, rect(10.0, last, 170.0, 40.0)));
+                    }
+                    places
+                }
+                Panel::Help | Panel::Details | Panel::Credits => {
                     vec![(Button::Close, rect(-75.0, last, 150.0, 40.0))]
                 }
                 Panel::Restart => vec![
                     (Button::ConfirmRestart, rect(-180.0, last, 175.0, 40.0)),
+                    (Button::Close, rect(5.0, last, 175.0, 40.0)),
+                ],
+                Panel::Erase(_) => vec![
+                    (Button::ConfirmErase, rect(-180.0, last, 175.0, 40.0)),
                     (Button::Close, rect(5.0, last, 175.0, 40.0)),
                 ],
                 Panel::Finished => vec![
@@ -631,6 +664,7 @@ pub fn zoom_to(book: &mut Book, area: Vec2, zoom: f32, focus: Option<(usize, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::{SLOTS, Slot};
     use crate::eras::ERAS;
 
     /// From the smallest allowed window to 4K, ultrawide and portrait.
@@ -704,7 +738,14 @@ mod tests {
 
     #[test]
     fn panels_and_the_menu_fit_at_any_size() {
-        let panels = [Panel::Settings, Panel::Help, Panel::Details, Panel::Restart];
+        let panels = [
+            Panel::Settings,
+            Panel::Help,
+            Panel::Details,
+            Panel::Credits,
+            Panel::Restart,
+            Panel::Erase(0),
+        ];
         for window in WINDOWS {
             let area = area_for_window(window);
             // The page with the longest bar, and so the menu furthest to the left.
@@ -877,6 +918,106 @@ mod tests {
         // Books can be seen but not clicked.
         assert_eq!(layout.covered, before);
         assert!(layout.button(Button::Volume(0)).is_none());
+    }
+
+    #[test]
+    fn the_main_menu_fits_at_any_size() {
+        for window in WINDOWS {
+            for (games, shows_games) in (0..=SLOTS).flat_map(|n| [(n, false), (n, true)]) {
+                let mut book = Book::history();
+                for slot in 0..games {
+                    book.switch_to(slot, Book::ice_age_caves());
+                }
+                book.show_menu();
+                if shows_games {
+                    book.show_games();
+                }
+                let layout = Layout::new(&book, area_for_window(window));
+                let paper = Rect::from_center_size(Vec2::ZERO, layout.page).inflate(-PAD + 1.0);
+                let erase = |button: &Button| matches!(button, Button::Erase(_));
+                let on_cards = layout.buttons.iter().filter(|(button, _)| erase(button));
+                assert_eq!(on_cards.count(), if shows_games { games } else { 0 });
+                let mut parts: Vec<Rect> = layout
+                    .buttons
+                    .iter()
+                    .filter(|(button, _)| !erase(button))
+                    .map(|(_, rect)| *rect)
+                    .collect();
+                let expected = if shows_games {
+                    SLOTS + 1
+                } else {
+                    5 + usize::from(games > 0)
+                };
+                assert_eq!(parts.len(), expected);
+                parts.push(layout.library.heading);
+                let niche = layout.library.sheets[1];
+                assert!(
+                    parts
+                        .iter()
+                        .all(|it| niche.contains(it.min) && niche.contains(it.max))
+                );
+                parts.push(layout.library.emblem.unwrap_or(layout.library.about));
+                for (i, part) in parts.iter().enumerate() {
+                    assert!(paper.contains(part.min) && paper.contains(part.max));
+                    assert!(parts[i + 1..].iter().all(|other| !overlap(*part, *other)));
+                }
+                for (button, rect) in &layout.buttons {
+                    assert_eq!(layout.button_at(rect.center()), Some(*button));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arrows_reach_everything_on_the_main_menu() {
+        let page = Vec2::new(1168.0, 768.0);
+        let walk = |book: &mut Book, ways: &[(Vec2, Button)]| {
+            for &(way, to) in ways {
+                let choice = choice_towards(book, page, way);
+                assert_eq!(choice, to);
+                book.choose_on_menu(choice);
+            }
+        };
+        let mut book = Book::ice_age_caves();
+        book.show_menu();
+        let (up, down) = (Vec2::Y, Vec2::NEG_Y);
+        walk(
+            &mut book,
+            &[
+                (up, Button::Continue),
+                (down, Button::NewGame),
+                (down, Button::LoadGame),
+                (down, Button::Settings),
+                (down, Button::Credits),
+                (down, Button::Quit),
+                (down, Button::Quit),
+                (up, Button::Credits),
+            ],
+        );
+        book.show_games();
+        walk(
+            &mut book,
+            &[
+                (down, Button::Slot(1)),
+                (down, Button::Slot(2)),
+                (down, Button::Eras),
+                (up, Button::Slot(2)),
+                (up, Button::Slot(1)),
+                (up, Button::Slot(0)),
+            ],
+        );
+        // Without a game there is nothing to load.
+        let mut book = Book::history();
+        book.show_menu();
+        walk(
+            &mut book,
+            &[(down, Button::Settings), (up, Button::NewGame)],
+        );
+        // The first place may hold a file that cannot be opened.
+        book.forget(0);
+        book.set_slot(0, Slot::Blocked);
+        book.show_games();
+        walk(&mut book, &[(down, Button::Slot(1))]);
     }
 
     #[test]

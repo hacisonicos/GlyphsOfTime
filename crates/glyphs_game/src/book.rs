@@ -13,6 +13,9 @@ use crate::{
 
 #[cfg(debug_assertions)]
 pub(crate) mod cheats;
+mod slots;
+
+pub use slots::{SLOTS, Slot, Summary, Wish};
 
 /// What to do about lines whose clue allows only one arrangement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +48,10 @@ const SAVE_TIME_EVERY: u64 = 30;
 /// Where the player is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
+    /// Closed doors, for a moment when the game starts. They open to the main menu.
+    Title,
+    /// The main menu, with the saved games.
+    Menu,
     /// All the books, one for each age.
     Shelf,
     /// One book, open at its chapters.
@@ -65,6 +72,10 @@ pub enum Panel {
     Restart,
     /// The page is solved: its picture and its story.
     Finished,
+    /// Asks whether to erase a saved game.
+    Erase(usize),
+    /// Who made the game, and what it is made with.
+    Credits,
 }
 
 /// Which part of a large puzzle is shown.
@@ -136,6 +147,16 @@ pub struct Book {
     tip_open: bool,
     /// Whether the open page was solved when the player last did something.
     was_solved: bool,
+    /// The saved games. What is known about the open one is old, so use `slot()`.
+    slots: [Slot; SLOTS],
+    /// The saved game that is open. Without a place to save there still is a first game.
+    slot: Option<usize>,
+    /// Where the open game goes on after the main menu.
+    resume: Screen,
+    menu_choice: Button,
+    /// Whether the main menu shows the saved games.
+    shows_games: bool,
+    wish: Option<Wish>,
     /// Whether the last attempt to save the game failed.
     pub save_failed: bool,
 }
@@ -182,6 +203,12 @@ impl Book {
             notes_open: false,
             tip_open: false,
             was_solved: false,
+            slots: [Slot::Empty; SLOTS],
+            slot: Some(0),
+            resume: Screen::Shelf,
+            menu_choice: Button::NewGame,
+            shows_games: false,
+            wish: None,
             save_failed: false,
         };
         assert!(!book.pages.is_empty(), "a book needs at least one page");
@@ -208,21 +235,21 @@ impl Book {
 
     /// The whole game as text: settings, then every page that has been opened.
     pub fn save(&self) -> String {
+        let screen = match self.screen {
+            Screen::Title | Screen::Menu => self.resume,
+            screen => screen,
+        };
         let mut text = format!(
-            "{SAVE_HEADER}\nopen {}\nshow {}\nauto-cross {}\nobvious-lines {}\n\
-             time-and-moves {}\npage-turning {}\n",
+            "{SAVE_HEADER}\nopen {}\nshow {}\n{}",
             self.pages[self.open].id,
-            match self.screen {
-                Screen::Shelf => "shelf",
+            match screen {
+                Screen::Title | Screen::Menu | Screen::Shelf => "shelf",
                 Screen::Chapters => "chapters",
                 Screen::Page => "page",
             },
-            if self.auto_cross { "on" } else { "off" },
-            self.obvious_lines.name(),
-            if self.shows_progress { "on" } else { "off" },
-            if self.turns_pages { "on" } else { "off" },
+            self.settings(),
         );
-        if self.screen == Screen::Chapters {
+        if screen == Screen::Chapters {
             // This can be in another book than the open page.
             text += &format!("chapter {}\n", ERAS[self.chosen].id);
         }
@@ -256,6 +283,33 @@ impl Book {
             }
         }
         text
+    }
+
+    fn settings(&self) -> String {
+        format!(
+            "auto-cross {}\nobvious-lines {}\ntime-and-moves {}\npage-turning {}\n",
+            if self.auto_cross { "on" } else { "off" },
+            self.obvious_lines.name(),
+            if self.shows_progress { "on" } else { "off" },
+            if self.turns_pages { "on" } else { "off" },
+        )
+    }
+
+    /// Only the settings, as a game in which nothing was played.
+    pub(crate) fn save_settings(&self) -> String {
+        let first = &self.pages[0].id;
+        format!(
+            "{SAVE_HEADER}\nopen {first}\nshow shelf\n{}",
+            self.settings()
+        )
+    }
+
+    /// The settings belong to the player and not to the game.
+    pub(crate) fn take_settings(&mut self, from: &Book) {
+        self.obvious_lines = from.obvious_lines;
+        self.shows_progress = from.shows_progress;
+        self.turns_pages = from.turns_pages;
+        self.set_auto_cross(from.auto_cross);
     }
 
     /// Continues a saved game. If the text cannot be read, nothing changes. A page whose puzzle
@@ -383,7 +437,7 @@ impl Book {
         let open = open.unwrap_or(0);
         match screen {
             Screen::Page => self.open_page(open),
-            Screen::Shelf | Screen::Chapters => {
+            Screen::Title | Screen::Menu | Screen::Shelf | Screen::Chapters => {
                 self.open = open;
                 self.show_shelf();
                 self.screen = screen;
@@ -603,6 +657,9 @@ impl Book {
             Button::Redo => self.board().can_redo() && !self.is_solved(),
             Button::Page(page) => self.is_unlocked(self.pages[page].era),
             Button::Play => self.chosen_page().is_some(),
+            Button::Continue => self.can_resume(),
+            Button::LoadGame => self.has_games(),
+            Button::Slot(slot) => self.slot(slot) != Slot::Blocked,
             Button::Notes => self.offers_signs(),
             Button::Restart => self.board().is_started(),
             Button::ClearSigns => self.board().has_signs(),
@@ -625,7 +682,7 @@ impl Book {
     /// How everything looks here.
     pub fn look(&self) -> &'static Look {
         match self.screen {
-            Screen::Shelf => &SHELF,
+            Screen::Title | Screen::Menu | Screen::Shelf => &SHELF,
             Screen::Chapters | Screen::Page => &VOLUMES[self.volume].look,
         }
     }
@@ -638,8 +695,7 @@ impl Book {
         self.choose_era(self.pages[self.open].era);
     }
 
-    /// Goes from the page to the chapters, from there to the shelf, and from the shelf back to
-    /// the page.
+    /// Goes from the page to the chapters, from there to the shelf, and then to the main menu.
     pub fn go_back(&mut self) {
         match self.screen {
             Screen::Page => {
@@ -649,7 +705,9 @@ impl Book {
             Screen::Chapters => {
                 self.screen = Screen::Shelf;
             }
-            Screen::Shelf => self.leave_shelf(),
+            Screen::Shelf => self.show_menu(),
+            Screen::Menu => self.show_main_menu(),
+            Screen::Title => {}
         }
     }
 
@@ -699,17 +757,6 @@ impl Book {
         match book.chapters().next() {
             Some(era) if !self.is_volume_open(volume) => self.about_era(era),
             _ => book.about.into(),
-        }
-    }
-
-    /// Whether there is a page to return to from the shelf.
-    pub fn can_go_back(&self) -> bool {
-        self.screen == Screen::Shelf && self.pages[self.open].opened
-    }
-
-    pub fn leave_shelf(&mut self) {
-        if self.can_go_back() {
-            self.open_page(self.open);
         }
     }
 
@@ -954,7 +1001,11 @@ impl Book {
     }
 
     pub fn toggle_auto_cross(&mut self) {
-        self.auto_cross = !self.auto_cross;
+        self.set_auto_cross(!self.auto_cross);
+    }
+
+    fn set_auto_cross(&mut self, on: bool) {
+        self.auto_cross = on;
         for page in &mut self.pages {
             page.board.auto_cross = self.auto_cross;
         }
@@ -1123,6 +1174,8 @@ mod tests {
         book.go_back();
         assert_eq!(book.screen(), Screen::Shelf);
         book.go_back();
+        assert_eq!(book.screen(), Screen::Menu);
+        book.resume();
         assert_eq!((book.screen(), book.page_number()), (Screen::Page, 4));
 
         // Opening the second book is news in the first one.
@@ -1263,7 +1316,7 @@ mod tests {
         book.show_panel(None);
         book.show_shelf();
         book.spend(Duration::from_secs(5));
-        book.leave_shelf();
+        book.open_page(book.open_place());
         book.toggle_progress();
         book.toggle_turning();
 

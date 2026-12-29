@@ -23,6 +23,8 @@ use glyphs_game::{
 
 enum Step {
     Move(usize, usize),
+    /// Only moves to a button.
+    Point(Button),
     /// Moves to a button and clicks it.
     Click(Button),
     /// Clicks a cell of the minimap.
@@ -68,6 +70,9 @@ fn main() {
     std::fs::create_dir_all(&folder).expect("the folder can be created");
 
     let mut app = glyphs_game::app();
+    let mut book = Book::history();
+    book.show_menu();
+    app.insert_resource(book);
     let steps = script();
     let pictures_left = steps
         .iter()
@@ -106,6 +111,24 @@ fn script() -> Vec<Step> {
     };
     let click = |x, y| drag(left, (x, y), (x, y));
     let mut steps = vec![
+        Check("the game starts with closed doors", |book| {
+            book.screen() == Screen::Title
+        }),
+        Picture("82-doors"),
+        Key(KeyCode::Space, " "),
+        Midway("83-doors-open", 0.45),
+        Midway("84-doors-open-wide", 0.75),
+        Check("the doors open to the main menu", |book| {
+            book.screen() == Screen::Menu && !book.can_resume()
+        }),
+        Picture("70-menu-new"),
+        Click(Button::Credits),
+        Picture("76-credits"),
+        Click(Button::Close),
+        Click(Button::NewGame),
+        Check("a new game starts at the shelf", |book| {
+            book.screen() == Screen::Shelf
+        }),
         Picture("00-shelf"),
         Click(Button::Volume(1)),
         Check("a locked book stays closed", |book| {
@@ -117,6 +140,8 @@ fn script() -> Vec<Step> {
         Midway("51-cover-opens", 0.6),
         Midway("52-contents-unfold", 0.85),
         Picture("00-chapters"),
+        Point(Button::Play),
+        Picture("81-pointing-at-play"),
         Click(Button::Era(1)),
         Picture("00-chapter-locked"),
         Click(Button::Play),
@@ -253,6 +278,10 @@ fn script() -> Vec<Step> {
                 steps.push(Key(KeyCode::KeyZ, "z"));
                 steps.push(Click(Button::Settings));
                 steps.push(Picture("05-settings"));
+                // A switch that is off, with the mouse still on it.
+                steps.push(Click(Button::Progress));
+                steps.push(Picture("79-switch-off"));
+                steps.push(Click(Button::Progress));
                 steps.push(Click(Button::Close));
             }
             5 => {
@@ -429,6 +458,33 @@ fn script() -> Vec<Step> {
                 steps.push(Picture("47-second-book-solved"));
                 steps.push(Click(Button::Era(3)));
                 steps.push(Picture("48-coming-later"));
+                steps.push(Click(Button::Settings));
+                steps.push(Picture("71-settings-menu-row"));
+                steps.push(Click(Button::Menu));
+                steps.push(Picture("72-menu"));
+                steps.push(Click(Button::LoadGame));
+                steps.push(Picture("77-load"));
+                steps.push(Click(Button::Erase(0)));
+                steps.push(Picture("73-erase"));
+                steps.push(Point(Button::Close));
+                steps.push(Picture("80-pointing"));
+                steps.push(Click(Button::Close));
+                for (name, width, height) in [
+                    ("74-menu-smallest", 640.0, 560.0),
+                    ("75-menu-portrait", 700.0, 1000.0),
+                ] {
+                    steps.push(Resize(width, height));
+                    steps.push(Picture(name));
+                    if width == 640.0 {
+                        steps.push(Click(Button::Eras));
+                        steps.push(Picture("78-list-smallest"));
+                    }
+                }
+                steps.push(Resize(1200.0, 800.0));
+                steps.push(Click(Button::Continue));
+                steps.push(Check("the game goes on at the same page", |book| {
+                    book.screen() == Screen::Page && book.puzzle().name == "Royal headcloth"
+                }));
             }
             7 => {
                 steps.push(Picture("13-hand"));
@@ -516,6 +572,10 @@ fn play(
     let step = script.next.pop().or_else(|| script.steps.next());
     match step {
         Some(Step::Move(x, y)) => move_mouse(layout.centre(x, y)),
+        Some(Step::Point(button)) => {
+            let rect = layout.button(button).expect("the button is on the page");
+            move_mouse(rect.center());
+        }
         Some(Step::Click(button)) => {
             let rect = layout.button(button).expect("the button is on the page");
             move_mouse(rect.center());

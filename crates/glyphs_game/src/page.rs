@@ -5,7 +5,7 @@ use glyphs_core::{Block, Cell, Colour, Goal, Line, SIGNS, Sign, Want};
 
 use crate::{
     Area, Book, Hover, Pointer,
-    book::{ObviousLines, Panel, Screen},
+    book::{Panel, Screen, Slot},
     icons::icon,
     layout::{Button, Layout, TIP_PAD, WORDS},
     shelf::{Fonts, Look},
@@ -13,6 +13,9 @@ use crate::{
 };
 
 mod library;
+mod menu;
+mod plates;
+mod room;
 mod tablet;
 
 const RED_PENCIL: Color = Color::srgb(0.78, 0.10, 0.10);
@@ -104,6 +107,8 @@ pub fn redraw(
     };
     desk.0 = artist.look.desk;
     match book.screen() {
+        Screen::Title => artist.doors(),
+        Screen::Menu => artist.main_menu(),
         Screen::Shelf => artist.shelf(),
         Screen::Chapters => artist.chapters(),
         Screen::Page => artist.puzzle_page(),
@@ -634,22 +639,34 @@ impl Artist<'_, '_, '_> {
             return;
         };
         let shadow = self.look.desk.with_alpha(0.6);
-        self.shape(shadow, Vec2::ZERO, self.layout.page, PANEL - 1.0, 0.0);
+        // The room around the main menu is larger than a page.
+        let shaded = match self.book.screen() {
+            Screen::Menu => self.layout.library.sheets[0].size(),
+            _ => self.layout.page,
+        };
+        self.shape(shadow, Vec2::ZERO, shaded, PANEL - 1.0, 0.0);
         if kind == Panel::Finished {
             return self.finished(sheet);
         }
-        self.shape(self.look.paper, sheet.center(), sheet.size(), PANEL, 0.0);
-        self.frame(self.look.ink, sheet, 2.0, PANEL + 0.5);
+        self.sheet(sheet);
         let era = self.book.era();
         let title = match kind {
             Panel::Settings => "Settings",
             Panel::Help => "How to play",
             Panel::Details => era.name,
+            Panel::Credits => "Credits",
             Panel::Restart => "Start again?",
+            Panel::Erase(_) => "Erase this game?",
             Panel::Finished => return,
         };
         let at = Vec2::new(sheet.center().x, sheet.max.y - 32.0);
-        self.text_at(title, 24.0, self.look.ink, at, PANEL + TEXT);
+        self.title_at(
+            title,
+            24.0,
+            self.look.ink,
+            at.extend(PANEL + TEXT),
+            self.lettering(),
+        );
         let mut inside = sheet.inflate(-28.0);
         inside.max.y = sheet.max.y - 62.0;
         match kind {
@@ -662,6 +679,21 @@ impl Artist<'_, '_, '_> {
             Panel::Restart => {
                 let text = "This erases everything on the page. It cannot be undone.";
                 self.lines_of_text(text, RED_PENCIL, inside, PANEL + TEXT);
+            }
+            Panel::Credits => {
+                self.lines_of_text(menu::CREDITS, self.look.ink, inside, PANEL + TEXT);
+            }
+            Panel::Erase(slot) => {
+                let solved = match self.book.slot(slot) {
+                    Slot::Game(game) => game.solved,
+                    _ => 0,
+                };
+                let pages = if solved == 1 { "page" } else { "pages" };
+                let game = slot + 1;
+                let text = format!(
+                    "Game {game} has {solved} solved {pages}. Erasing it cannot be undone."
+                );
+                self.lines_of_text(&text, RED_PENCIL, inside, PANEL + TEXT);
             }
             Panel::Details => {
                 let puzzle = self.book.puzzle();
@@ -705,6 +737,9 @@ impl Artist<'_, '_, '_> {
         .with_alpha(strength);
         match button {
             Button::Volume(_) | Button::Era(_) | Button::Page(_) => return,
+            Button::Erase(_) => return self.icon(button, rect.center(), self.look.faint, base),
+            // The main menu draws its own buttons.
+            _ if self.book.screen() == Screen::Menu && base == 0.0 => return,
             Button::Pencil(colour) => return self.pencil(colour, rect, strength),
             Button::Sign(sign) => return self.sign_choice(sign, rect, base),
             Button::Notes => {
@@ -727,16 +762,13 @@ impl Artist<'_, '_, '_> {
             }
             _ => {}
         }
-        if button != Button::ClearSigns {
-            let line = self.look.faint.with_alpha(strength);
-            self.frame(line, rect, 1.5, base + ON_PAPER);
+        match button {
+            Button::ClearSigns => self.text_at("Clear", 14.0, ink, rect.center(), base + TEXT),
+            Button::AutoCross | Button::ObviousLines | Button::Progress | Button::Turning => {
+                self.setting(button, rect);
+            }
+            _ => self.word_button(button, rect, base),
         }
-        let label = if button == Button::ClearSigns {
-            "Clear".into()
-        } else {
-            name(self.book, button)
-        };
-        self.text_at(&label, 14.0, ink, rect.center(), base + TEXT);
     }
 
     fn icon(&mut self, button: Button, at: Vec2, ink: Color, base: f32) {
@@ -871,7 +903,7 @@ const HELP: [(&str, &str); 16] = [
     ("G", "Show or hide a tip or the story"),
     ("+, -, mouse wheel", "Zoom"),
     ("B, N", "Previous page, next page"),
-    ("E, D, H, S", "Book, details, help, settings"),
+    ("E, D, H, S", "Back, details, help, settings"),
 ];
 
 /// The number key of a sign. They follow the colours.
@@ -890,6 +922,8 @@ fn has_words(button: Button) -> bool {
             | Button::ObviousLines
             | Button::Progress
             | Button::Turning
+            | Button::Menu
+            | Button::ConfirmErase
             | Button::ClearSigns
     )
 }
@@ -906,30 +940,10 @@ fn name(book: &Book, button: Button) -> String {
         Button::Sign(sign) => {
             return format!("{} ({})", SIGNS[usize::from(sign)], sign_key(sign));
         }
-        Button::Turning => {
-            let state = if book.turns_pages() { "on" } else { "off" };
-            return format!("4  Page turning: {state}");
-        }
-        Button::Progress => {
-            let state = if book.shows_progress() {
-                "shown"
-            } else {
-                "hidden"
-            };
-            return format!("3  Time and moves: {state}");
-        }
-        Button::AutoCross => {
-            let state = if book.auto_cross() { "on" } else { "off" };
-            return format!("1  Cross out finished lines: {state}");
-        }
-        Button::ObviousLines => {
-            let state = match book.obvious_lines() {
-                ObviousLines::Leave => "leave to me",
-                ObviousLines::Offer => "offer to fill",
-                ObviousLines::Fill => "fill on new pages",
-            };
-            return format!("2  Obvious lines: {state}");
-        }
+        Button::Turning => "Page turning",
+        Button::Progress => "Time and moves",
+        Button::AutoCross => "Cross out finished lines",
+        Button::ObviousLines => "Obvious lines",
         Button::Play => {
             let Some(page) = book.chosen_page() else {
                 return "Nothing to play yet".into();
@@ -938,14 +952,28 @@ fn name(book: &Book, button: Button) -> String {
             return format!("Open page {number} (Enter)");
         }
         // These are drawn in their own way.
-        Button::Volume(_) | Button::Era(_) | Button::Page(_) => "",
+        Button::Volume(_) | Button::Era(_) | Button::Page(_) | Button::Slot(_) => "",
+        Button::Continue => {
+            let game = book.open_slot().map_or(1, |slot| slot + 1);
+            return format!("Continue game {game}");
+        }
+        Button::Erase(_) => "Erase this game (Delete)",
+        Button::ConfirmErase => "Yes, erase (R)",
+        Button::Menu => "Main menu",
+        Button::Quit => "Quit",
+        Button::NewGame => "New game",
+        Button::LoadGame => "Load game",
+        Button::Credits => "Credits",
+        Button::Settings if book.screen() == Screen::Menu => "Settings",
         Button::Notes => "Notes (5 to 8)",
         Button::ClearSigns => "Clear all notes (C)",
         Button::Undo => "Undo (Z)",
         Button::Redo => "Redo (Y)",
         Button::Restart => "Start again (R)",
         Button::ConfirmRestart => "Yes, erase (R)",
-        Button::Close if book.panel() == Some(Panel::Restart) => "No, keep it (Esc)",
+        Button::Close if matches!(book.panel(), Some(Panel::Restart | Panel::Erase(_))) => {
+            "No, keep it (Esc)"
+        }
         Button::Close if book.panel() == Some(Panel::Finished) => "See the page (Esc)",
         Button::Close => "Close (Esc)",
         Button::PreviousPage => "Previous page (B)",
@@ -957,7 +985,8 @@ fn name(book: &Book, button: Button) -> String {
         Button::KeepTracing => "Keep the idea (Enter)",
         Button::DiscardTracing => "Discard the idea (Esc)",
         Button::Eras => match book.screen() {
-            Screen::Shelf => "Back to your page (E)",
+            Screen::Title | Screen::Menu => "Back",
+            Screen::Shelf => "Main menu (E)",
             Screen::Chapters => "Back to the shelf (E)",
             Screen::Page => "Back to the book (E)",
         },
@@ -974,16 +1003,24 @@ fn name(book: &Book, button: Button) -> String {
 #[derive(Component)]
 pub struct NameTag;
 
-/// Buttons only show a picture, so pointing at one shows its name and key.
+/// Buttons only show a picture, so pointing at one shows its name and key. Buttons with words
+/// light up instead.
+#[allow(clippy::too_many_arguments)]
 pub fn show_name(
     mut commands: Commands,
     book: Res<Book>,
     area: Res<Area>,
-    hover: Res<Hover>,
+    mut hover: ResMut<Hover>,
     turn: Res<Turn>,
     mut was_away: Local<bool>,
+    mut last_panel: Local<Option<Panel>>,
     old: Query<Entity, With<NameTag>>,
 ) {
+    let panel = book.panel();
+    if std::mem::replace(&mut *last_panel, panel) != panel && !hover.is_changed() {
+        // A panel can have the same button as the page, but in another place than the mouse.
+        hover.0 = None;
+    }
     let away = turn.brings_page();
     let same = std::mem::replace(&mut *was_away, away) == away;
     if same && !book.is_changed() && !area.is_changed() && !hover.is_changed() {
@@ -995,6 +1032,15 @@ pub fn show_name(
     let Some(button) = hover.0.filter(|_| !away) else {
         return;
     };
+    if let Some((colour, base)) = plates::glow(&book, button)
+        && let Some(rect) = Layout::new(&book, area.0).button(button)
+    {
+        commands.spawn((
+            NameTag,
+            Sprite::from_color(colour, rect.size() - 3.0),
+            Transform::from_translation(rect.center().extend(base + LINE + 0.5)),
+        ));
+    }
     // The name of a button would only be in the way of the menu or tip that lies next to it.
     let on_menu = match button {
         Button::Notes => book.notes_open(),
@@ -1005,7 +1051,8 @@ pub fn show_name(
         button,
         Button::Volume(_) | Button::Era(_) | Button::Page(_) | Button::Play
     );
-    if has_no_tag || book.panel().is_some() || on_menu {
+    let has_words = book.screen() == Screen::Menu && !matches!(button, Button::Erase(_));
+    if has_no_tag || has_words || book.panel().is_some() || on_menu {
         return;
     }
     let layout = Layout::new(&book, area.0);
