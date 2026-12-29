@@ -11,7 +11,8 @@ mod solver;
 pub use board::{Board, Mark, SavedBoard, Seen};
 pub use lesson::{Goal, Line, Step, Want};
 pub use line::{
-    Block, Cell, Colour, blocks, finished_blocks, line_possible, line_satisfied, obvious_line,
+    Block, Cell, Colour, blocks, finished_blocks, is_mirrored, line_possible, line_satisfied,
+    mirrored_line_possible, obvious_line,
 };
 pub use puzzle::{MAX_COLOURS, Pencil, Puzzle, PuzzleError};
 pub use solver::solve_by_lines;

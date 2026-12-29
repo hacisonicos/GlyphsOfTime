@@ -46,6 +46,23 @@ pub fn line_possible(cells: &[Cell], clue: &[Block]) -> bool {
     clue_fits(&options, clue)
 }
 
+/// Like `line_possible`, for a line whose right half mirrors its left half.
+///
+/// This still looks at one line only: both halves are in it.
+pub fn mirrored_line_possible(cells: &[Cell], clue: &[Block]) -> bool {
+    let options: Vec<Options> = cells.iter().copied().map(Options::from).collect();
+    mirrored_clue_fits(&options, clue)
+}
+
+/// Whether the marks so far are the same on both sides. Crosses are only notes.
+pub fn is_mirrored(cells: &[Cell]) -> bool {
+    let filled = |cell: &Cell| match cell {
+        Cell::Filled(colour) => Some(*colour),
+        _ => None,
+    };
+    cells.iter().map(filled).eq(cells.iter().rev().map(filled))
+}
+
 /// Everything a cell could still turn out to be: blank, or one of the colours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Options(u32);
@@ -73,6 +90,10 @@ impl Options {
         self.0 & other.0 != 0
     }
 
+    fn and(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
     pub(crate) fn with(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
@@ -81,6 +102,44 @@ impl Options {
 /// Whether the clue can be placed so that every cell is one of its options.
 pub(crate) fn clue_fits(cells: &[Options], clue: &[Block]) -> bool {
     placements(cells, clue)[clue.len()][cells.len()]
+}
+
+/// Whether the clue can be placed so that the line reads the same from both ends.
+///
+/// With an odd number of blocks, the middle one lies exactly on the fold. The others are shared
+/// equally between the two sides, so it is enough to place the first half.
+pub(crate) fn mirrored_clue_fits(cells: &[Options], clue: &[Block]) -> bool {
+    if !clue.iter().eq(clue.iter().rev()) {
+        return false;
+    }
+    let both: Vec<Options> = cells
+        .iter()
+        .zip(cells.iter().rev())
+        .map(|(a, b)| a.and(*b))
+        .collect();
+    let (len, before) = (cells.len(), &clue[..clue.len() / 2]);
+    let (mut side, needs_gap) = if clue.len() % 2 == 1 {
+        let middle = clue[clue.len() / 2];
+        if middle.length > len || (len - middle.length) % 2 == 1 {
+            return false;
+        }
+        let start = (len - middle.length) / 2;
+        if !block_fits(&both, middle, start) {
+            return false;
+        }
+        let same = before.last().is_some_and(|b| b.colour == middle.colour);
+        (both[..start].to_vec(), same)
+    } else {
+        // The two blocks next to the fold have the same colour, so they cannot touch.
+        (both[..len.div_ceil(2)].to_vec(), !clue.is_empty())
+    };
+    if needs_gap {
+        match side.last_mut() {
+            Some(last) if last.allows(Options::BLANK) => *last = Options::BLANK,
+            _ => return false,
+        }
+    }
+    clue_fits(&side, before)
 }
 
 /// `placements[k][i]`: the first `k` blocks can be placed within the first `i` cells,
@@ -339,5 +398,54 @@ mod tests {
     #[test]
     fn matches_brute_force_in_two_colours() {
         compare_with_brute_force(4, &[Cell::Filled(0), Cell::Filled(1)]);
+    }
+
+    #[test]
+    fn a_mirrored_line_puts_its_middle_block_on_the_fold() {
+        assert!(mirrored_line_possible(&line("..#.."), &clue("3")));
+        assert!(line_possible(&line("#...."), &clue("3")));
+        assert!(!mirrored_line_possible(&line("#...."), &clue("3")));
+        assert!(!mirrored_line_possible(&line("....."), &clue("2")));
+        // Marks on one side also count for the other.
+        assert!(!mirrored_line_possible(&line("#...x"), &clue("1 1")));
+        assert!(!mirrored_line_possible(&line("..#.."), &clue("1 1")));
+    }
+
+    #[test]
+    fn mirrored_lines_agree_with_trying_everything() {
+        let kinds = [Cell::Crossed, Cell::Filled(0), Cell::Filled(1)];
+        let marks = [Cell::Empty, Cell::Crossed, Cell::Filled(0), Cell::Filled(1)];
+        let all = |kinds: &[Cell], len: usize| -> Vec<Vec<Cell>> {
+            (0..kinds.len().pow(len as u32))
+                .map(|n| {
+                    (0..len as u32)
+                        .map(|i| kinds[n / kinds.len().pow(i) % kinds.len()])
+                        .collect()
+                })
+                .collect()
+        };
+        for len in 1..=6 {
+            let answers: Vec<_> = all(&kinds, len)
+                .into_iter()
+                .filter(|line| is_mirrored(line))
+                .collect();
+            let mut clues: Vec<_> = answers.iter().map(|line| blocks(line)).collect();
+            clues.sort();
+            clues.dedup();
+            for marked in all(&marks, len) {
+                let agrees = |line: &&Vec<Cell>| {
+                    let mut pairs = marked.iter().zip(line.iter());
+                    pairs.all(|(mark, cell)| *mark == Cell::Empty || mark == cell)
+                };
+                let possible: Vec<_> = answers.iter().filter(agrees).map(|l| blocks(l)).collect();
+                for clue in &clues {
+                    assert_eq!(
+                        mirrored_line_possible(&marked, clue),
+                        possible.contains(clue),
+                        "{marked:?} {clue:?}"
+                    );
+                }
+            }
+        }
     }
 }

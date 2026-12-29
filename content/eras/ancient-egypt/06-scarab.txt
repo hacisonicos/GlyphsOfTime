@@ -1,0 +1,22 @@
+name: Scarab
+note: This beetle was used to write the word for coming into being. It was linked to the rising sun.
+symmetry: left-right
+colour: r sun b5482a
+colour: k kohl 2b2622
+colour: b faience 2a7f86
+
+......rrr......
+.....rrrrr.....
+.....rrrrr.....
+.kk...rrr...kk.
+.k..kkkkkkk..k.
+.k.kkkkkkkkk.k.
+.k.k.bbbbb.k.k.
+....bbbkbbb....
+.kkbbbbkbbbbkk.
+kk.bbbbkbbbb.kk
+k..bbbbkbbbb..k
+..kbbbbkbbbbk..
+.kk.bbbkbbb.kk.
+.k..bbbkbbb..k.
+.k...bbbbb...k.

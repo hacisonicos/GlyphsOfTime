@@ -4,7 +4,7 @@ use std::{error::Error, fmt};
 
 use crate::{
     lesson::{Goal, Step, parse_ranges, parse_step},
-    line::{Block, Cell, Colour, blocks},
+    line::{Block, Cell, Colour, blocks, is_mirrored},
 };
 
 /// Each colour also has its own symbol in the game, and there are only so many clear ones.
@@ -27,6 +27,8 @@ pub struct Puzzle {
     pub colours: Vec<Pencil>,
     /// Cells that are filled in from the start: column, row and colour.
     pub finds: Vec<(usize, usize, Colour)>,
+    /// Whether the right half mirrors the left half. The player is told, and may need it.
+    pub mirrored: bool,
     pub row_clues: Vec<Vec<Block>>,
     pub column_clues: Vec<Vec<Block>>,
 }
@@ -40,6 +42,8 @@ pub enum PuzzleError {
     UnusedColour(String),
     BadStep(String),
     BadFind(String),
+    BadSymmetry(String),
+    NotSymmetrical { row: usize },
     EmptyPicture,
     UnevenRow { row: usize },
     UnknownSymbol { row: usize, symbol: char },
@@ -62,6 +66,12 @@ impl fmt::Display for PuzzleError {
                 f,
                 "bad find {find:?}; write filled cells, such as `row 3 cells 2,5`"
             ),
+            Self::BadSymmetry(value) => {
+                write!(f, "unknown symmetry {value:?}; only `left-right` exists")
+            }
+            Self::NotSymmetrical { row } => {
+                write!(f, "picture row {row} is not the same on both sides")
+            }
             Self::EmptyPicture => write!(f, "the puzzle has no picture"),
             Self::UnevenRow { row } => write!(f, "picture row {row} has a different length"),
             Self::UnknownSymbol { row, symbol } => {
@@ -80,7 +90,7 @@ impl Puzzle {
     /// Reads header lines, a blank line, then the picture.
     ///
     /// Headers are `name:`, and optionally `note:`, `step:` lines (see `parse_step`), `find:` lines with
-    /// cells that are filled in from the start, and one `colour:` line per colour (symbol, name,
+    /// cells that are filled in from the start, `symmetry: left-right` if both halves match, and one `colour:` line per colour (symbol, name,
     /// hex value). In the picture `.` is blank and every other symbol is a colour.
     /// Without `colour:` lines the puzzle is black and white, drawn with `#`.
     pub fn parse(text: &str) -> Result<Self, PuzzleError> {
@@ -88,6 +98,7 @@ impl Puzzle {
         let (mut name, mut note) = (String::new(), String::new());
         let mut steps = Vec::new();
         let mut finds = Vec::new();
+        let mut mirrored = false;
         let mut symbols = Vec::new();
         let mut colours = Vec::new();
         for line in lines.by_ref().take_while(|line| !line.is_empty()) {
@@ -95,6 +106,10 @@ impl Puzzle {
                 Some(("name", value)) => name = value.trim().into(),
                 Some(("note", value)) => note = value.trim().into(),
                 Some(("step", value)) => steps.push(value.trim()),
+                Some(("symmetry", value)) if value.trim() == "left-right" => mirrored = true,
+                Some(("symmetry", value)) => {
+                    return Err(PuzzleError::BadSymmetry(value.trim().into()));
+                }
                 Some(("find", value)) => finds.push(value.trim()),
                 Some(("colour", value)) => {
                     let (symbol, pencil) = parse_colour(value)
@@ -142,6 +157,9 @@ impl Puzzle {
             picture.push(cells);
         }
         let width = picture.first().ok_or(PuzzleError::EmptyPicture)?.len();
+        if mirrored && let Some(row) = picture.iter().position(|row| !is_mirrored(row)) {
+            return Err(PuzzleError::NotSymmetrical { row: row + 1 });
+        }
         for (index, pencil) in colours.iter().enumerate() {
             if !picture
                 .iter()
@@ -175,6 +193,7 @@ impl Puzzle {
             steps,
             colours,
             finds,
+            mirrored,
             row_clues: picture.iter().map(|row| blocks(row)).collect(),
             column_clues: (0..width)
                 .map(|x| blocks(&picture.iter().map(|row| row[x]).collect::<Vec<_>>()))
@@ -337,5 +356,21 @@ mod tests {
         ] {
             assert_eq!(parse(bad), Err(PuzzleError::BadFind(bad.into())));
         }
+    }
+
+    #[test]
+    fn a_symmetrical_picture_must_be_the_same_on_both_sides() {
+        let parse = |how: &str, row: &str| {
+            Puzzle::parse(&format!("name: T\nsymmetry: {how}\n\n###\n{row}\n"))
+        };
+        assert!(parse("left-right", "#.#").unwrap().mirrored);
+        assert_eq!(
+            parse("left-right", "##."),
+            Err(PuzzleError::NotSymmetrical { row: 2 })
+        );
+        assert_eq!(
+            parse("up", "#.#"),
+            Err(PuzzleError::BadSymmetry("up".into()))
+        );
     }
 }

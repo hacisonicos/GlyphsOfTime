@@ -108,9 +108,12 @@ fn script() -> Vec<Step> {
     // Turn through a book of our own to know every answer in advance.
     let mut book = Book::ice_age_caves();
     let caves = (1..=book.page_count()).map(|page| (0, page));
-    for (era, page) in caves.chain((1..=4).map(|page| (1, page))) {
+    for (era, page) in caves
+        .chain((1..=4).map(|page| (1, page)))
+        .chain((1..=8).map(|page| (2, page)))
+    {
         // The caves have pages with their own checks.
-        let special = if era == 0 { page } else { 100 + page };
+        let special = 100 * era + page;
         if special == 101 {
             steps.push(Click(Button::Eras));
             steps.push(Picture("18-tree-unlocked"));
@@ -132,6 +135,25 @@ fn script() -> Vec<Step> {
                 !book.tree_open() && book.era().name == "First farmers"
             }));
             steps.push(Picture("22-finds"));
+        }
+        if special == 201 {
+            steps.push(Click(Button::Eras));
+            steps.push(Picture("26-tree-egypt"));
+            steps.push(Click(Button::Era(2)));
+            book.show_tree();
+            book.enter_era(2);
+            steps.push(Check("Ancient Egypt opens", |book| {
+                !book.tree_open() && book.era().name == "Ancient Egypt"
+            }));
+            steps.push(Picture("27-fold-lesson"));
+            steps.extend(drag(left, (0, 0), (2, 0)));
+            steps.push(Check("a block beside the fold is marked", |book| {
+                !book.board().row_possible(0)
+            }));
+            steps.push(Key(KeyCode::KeyZ, "z"));
+        }
+        if special == 203 {
+            steps.push(Picture("28-fold"));
         }
         match special {
             1 => {
@@ -275,6 +297,14 @@ fn script() -> Vec<Step> {
             102 => steps.push(Picture("23-pot")),
             103 => steps.push(Picture("24-house")),
             104 => steps.push(Picture("25-stones")),
+            201 => steps.push(Picture("30-ankh")),
+            202 => steps.push(Picture("31-viper")),
+            203 => steps.push(Picture("32-djed")),
+            204 => steps.push(Picture("33-lotus")),
+            205 => steps.push(Picture("34-eye")),
+            206 => steps.push(Picture("35-scarab")),
+            207 => steps.push(Picture("36-ibis")),
+            208 => steps.push(Picture("37-headcloth")),
             7 => {
                 steps.push(Picture("13-hand"));
                 steps.push(Key(KeyCode::KeyR, "r"));

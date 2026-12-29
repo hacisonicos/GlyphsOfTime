@@ -1,8 +1,8 @@
 //! A puzzle being played: the player's marks, strokes, undo history and place in the lesson.
 
 use crate::{
-    Cell, Colour, Goal, Puzzle, Step, Want, finished_blocks, line_possible, line_satisfied,
-    obvious_line,
+    Cell, Colour, Goal, Puzzle, Step, Want, finished_blocks, is_mirrored, line_possible,
+    line_satisfied, mirrored_line_possible, obvious_line,
 };
 
 /// What the player is drawing.
@@ -200,7 +200,12 @@ impl Board {
     }
 
     pub fn row_possible(&self, y: usize) -> bool {
-        line_possible(&self.row(y), &self.puzzle.row_clues[y])
+        let possible = if self.puzzle.mirrored {
+            mirrored_line_possible
+        } else {
+            line_possible
+        };
+        possible(&self.row(y), &self.puzzle.row_clues[y])
     }
 
     pub fn column_possible(&self, x: usize) -> bool {
@@ -209,6 +214,10 @@ impl Board {
 
     /// Which numbers of the row's clue can be crossed out.
     pub fn row_finished(&self, y: usize) -> Vec<bool> {
+        if !self.row_possible(y) {
+            // Only the fold may rule the row out, which `finished_blocks` does not know about.
+            return vec![false; self.puzzle.row_clues[y].len()];
+        }
         finished_blocks(&self.row(y), &self.puzzle.row_clues[y])
     }
 
@@ -218,14 +227,16 @@ impl Board {
     }
 
     fn row_met(&self, y: usize) -> bool {
-        line_satisfied(&self.row(y), &self.puzzle.row_clues[y])
+        let row = self.row(y);
+        line_satisfied(&row, &self.puzzle.row_clues[y])
+            && (!self.puzzle.mirrored || is_mirrored(&row))
     }
 
     fn column_met(&self, x: usize) -> bool {
         line_satisfied(&self.column(x), &self.puzzle.column_clues[x])
     }
 
-    /// Whether every clue is satisfied. The marks are never compared with a stored picture.
+    /// Whether every clue is satisfied, on both sides alike if the puzzle says so. The marks are never compared with a stored picture.
     pub fn is_complete(&self) -> bool {
         (0..self.puzzle.height()).all(|y| self.row_met(y))
             && (0..self.puzzle.width()).all(|x| self.column_met(x))
@@ -728,6 +739,57 @@ mod tests {
         saved.marks[0] = "...".into();
         let restored = Board::restore(board.puzzle().clone(), &saved).unwrap();
         assert_eq!(restored.cell(0, 0), Cell::Filled(0));
+    }
+
+    #[test]
+    fn a_symmetrical_row_is_only_done_when_both_sides_match() {
+        let text = "name: T\nsymmetry: left-right\n\n.#.\n";
+        let mut board = Board::new(Puzzle::parse(text).unwrap());
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        assert!(!board.row_possible(0) && !board.is_complete());
+        board.undo();
+        tap(&mut board, 1, 0, Mark::Fill(0));
+        assert!(board.row_possible(0) && board.is_complete());
+    }
+
+    /// Tries every way to mark some symmetrical rows, so that no state is left unexplained.
+    #[test]
+    fn symmetrical_rows_always_agree_with_their_clue() {
+        for picture in [
+            "..a..", "a...a", "ab.ba", "aabaa", ".aa.", "a..a", "....", "a",
+        ] {
+            let mut colours = "colour: a red ff0000\n".to_string();
+            if picture.contains('b') {
+                colours += "colour: b blue 0000ff\n";
+            }
+            // A second row, which stays empty, makes sure that the first colour is used.
+            let (width, below) = (picture.len(), "a".repeat(picture.len()));
+            let text = format!("name: T\nsymmetry: left-right\n{colours}\n{picture}\n{below}\n");
+            let puzzle = Puzzle::parse(&text).unwrap();
+            let letters = &['.', 'x', '1', '2'][..2 + puzzle.colours.len()];
+            for n in 0..letters.len().pow(width as u32) {
+                let marks: String = (0..width as u32)
+                    .map(|i| letters[n / letters.len().pow(i) % letters.len()])
+                    .collect();
+                let saved = SavedBoard {
+                    marks: vec![marks.clone(), ".".repeat(width)],
+                    ..SavedBoard::default()
+                };
+                let board = Board::restore(puzzle.clone(), &saved).unwrap();
+                let context = format!("{marks} for {picture}");
+                let clue_met = line_satisfied(&board.row(0), &board.puzzle.row_clues[0]);
+                assert!(
+                    !clue_met || board.row_met(0) != !board.row_possible(0),
+                    "{context}"
+                );
+                let finished = board.row_finished(0);
+                assert!(
+                    board.row_possible(0) || !finished.contains(&true),
+                    "{context}"
+                );
+                assert!(!board.row_met(0) || !finished.contains(&false), "{context}");
+            }
+        }
     }
 
     #[test]

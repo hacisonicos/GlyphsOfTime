@@ -72,6 +72,7 @@ pub fn redraw(
     } else {
         artist.tracing_paper();
         artist.grid();
+        artist.fold();
         artist.marks();
         artist.tile_numbers();
         artist.clues();
@@ -125,6 +126,16 @@ impl Artist<'_, '_, '_> {
                 LINE,
                 0.0,
             );
+        }
+    }
+
+    /// The line that splits a symmetrical glyph into two matching halves.
+    fn fold(&mut self) {
+        if !self.book.puzzle().mirrored || self.book.is_solved() {
+            return;
+        }
+        for dash in self.layout.fold() {
+            self.shape(GUIDE, dash.center(), dash.size(), LINE + 0.2, 0.0);
         }
     }
 
@@ -473,6 +484,9 @@ impl Artist<'_, '_, '_> {
             Some(step) => step.text.as_str(),
             None if book.board().is_tracing() => {
                 "You are drawing on tracing paper. Keep your idea, or discard it to go back."
+            }
+            None if puzzle.mirrored => {
+                "This glyph is symmetrical. The two sides of the dashed fold match."
             }
             None => "",
         };
