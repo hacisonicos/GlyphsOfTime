@@ -88,7 +88,8 @@ pub struct Board {
 
 impl Board {
     pub fn new(puzzle: Puzzle) -> Self {
-        let slots = vec![Slot::default(); puzzle.width() * puzzle.height()];
+        let mut slots = vec![Slot::default(); puzzle.width() * puzzle.height()];
+        place_finds(&puzzle, &mut slots);
         Self {
             puzzle,
             slots,
@@ -161,7 +162,21 @@ impl Board {
                 erased: letter == '-',
             })
         };
-        rows.iter().flat_map(|row| row.chars()).map(slot).collect()
+        let mut slots: Vec<Slot> = rows
+            .iter()
+            .flat_map(|row| row.chars())
+            .map(slot)
+            .collect::<Option<_>>()?;
+        place_finds(&self.puzzle, &mut slots);
+        Some(slots)
+    }
+
+    /// Whether this cell was filled in from the start. Finds cannot be changed.
+    pub fn is_find(&self, x: usize, y: usize) -> bool {
+        self.puzzle
+            .finds
+            .iter()
+            .any(|find| (find.0, find.1) == (x, y))
     }
 
     pub fn puzzle(&self) -> &Puzzle {
@@ -223,7 +238,12 @@ impl Board {
     /// Puts the pencil down on a cell. Marking a cell that already has the same mark erases it.
     pub fn begin_stroke(&mut self, x: usize, y: usize, mark: Mark) {
         self.end_stroke();
-        let from = self.cell(x, y);
+        // A stroke that starts on a find leaves it alone and marks the empty cells after it.
+        let from = if self.is_find(x, y) {
+            Cell::Empty
+        } else {
+            self.cell(x, y)
+        };
         let to = match mark {
             Mark::Fill(colour) if from == Cell::Filled(colour) => Cell::Empty,
             Mark::Fill(colour) => Cell::Filled(colour),
@@ -279,11 +299,13 @@ impl Board {
     pub fn drag_count(&self) -> Option<((usize, usize), usize)> {
         let stroke = self.stroke.as_ref()?;
         let (x, y) = stroke.start;
-        let (line, at) = match stroke.axis? {
-            Axis::Row => (self.row(y), x),
-            Axis::Column => (self.column(x), y),
+        let (line, start, end) = match stroke.axis? {
+            Axis::Row => (self.row(y), x, stroke.end.0),
+            Axis::Column => (self.column(x), y, stroke.end.1),
         };
-        let count = if matches!(stroke.to, Cell::Filled(_)) {
+        // A find of another colour, where the stroke may start, is not part of the block.
+        let at = if line[start] == stroke.to { start } else { end };
+        let count = if line[at] == stroke.to && matches!(stroke.to, Cell::Filled(_)) {
             let same = |cell: &&Cell| **cell == stroke.to;
             let before = line[..at].iter().rev().take_while(same).count();
             before + line[at..].iter().take_while(same).count()
@@ -312,12 +334,17 @@ impl Board {
 
     /// Lifts the pencil. The whole stroke becomes one undo step.
     pub fn end_stroke(&mut self) {
-        if let Some(stroke) = self.stroke.take() {
+        if let Some(stroke) = self.stroke.take()
+            && !stroke.changes.is_empty()
+        {
             self.record(stroke.changes);
         }
     }
 
     fn draw(&mut self, x: usize, y: usize) {
+        if self.is_find(x, y) {
+            return;
+        }
         let index = self.index(x, y);
         let slot = &mut self.slots[index];
         if let Some(stroke) = &mut self.stroke
@@ -576,6 +603,15 @@ impl Board {
     }
 }
 
+fn place_finds(puzzle: &Puzzle, slots: &mut [Slot]) {
+    for &(x, y, colour) in &puzzle.finds {
+        slots[y * puzzle.width() + x] = Slot {
+            cell: Cell::Filled(colour),
+            ..Slot::default()
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,6 +699,49 @@ mod tests {
         assert_eq!(board.cell(1, 1), Cell::Filled(0));
         assert!(board.undo() && board.undo());
         assert_eq!(board.row(0), [Cell::Empty; 3]);
+    }
+
+    #[test]
+    fn finds_are_there_from_the_start_and_cannot_be_changed() {
+        let text = "name: T\nfind: row 1 cells 1\n\n###\n.#.\n";
+        let mut board = Board::new(Puzzle::parse(text).unwrap());
+        assert_eq!(board.cell(0, 0), Cell::Filled(0));
+        tap(&mut board, 0, 0, Mark::Fill(0));
+        tap(&mut board, 0, 0, Mark::Cross);
+        assert_eq!(board.cell(0, 0), Cell::Filled(0));
+        assert!(
+            !board.undo(),
+            "nothing happened, so there is nothing to undo"
+        );
+
+        // A drag can start on a find, and counts it.
+        board.begin_stroke(0, 0, Mark::Fill(0));
+        board.extend_stroke(2, 0);
+        assert_eq!(board.drag_count(), Some(((2, 0), 3)));
+        board.end_stroke();
+        assert_eq!(board.row(0), [Cell::Filled(0); 3]);
+        board.undo();
+        assert_eq!(board.row(0), [Cell::Filled(0), Cell::Empty, Cell::Empty]);
+
+        // A save that lost the find gets it back.
+        let mut saved = board.save();
+        saved.marks[0] = "...".into();
+        let restored = Board::restore(board.puzzle().clone(), &saved).unwrap();
+        assert_eq!(restored.cell(0, 0), Cell::Filled(0));
+    }
+
+    #[test]
+    fn a_drag_from_a_find_of_another_colour_counts_the_new_block() {
+        let text =
+            "name: T\ncolour: a one 000000\ncolour: b two ffffff\nfind: row 1 cells 1\n\nabbb\n";
+        let mut board = Board::new(Puzzle::parse(text).unwrap());
+        tap(&mut board, 3, 0, Mark::Fill(1));
+        board.begin_stroke(0, 0, Mark::Fill(1));
+        board.extend_stroke(2, 0);
+        assert_eq!(board.drag_count(), Some(((2, 0), 3)));
+        board.end_stroke();
+        assert_eq!(board.cell(0, 0), Cell::Filled(0));
+        assert!(board.is_complete());
     }
 
     #[test]

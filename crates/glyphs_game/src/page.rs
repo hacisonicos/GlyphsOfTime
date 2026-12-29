@@ -6,7 +6,8 @@ use glyphs_core::{Block, Cell, Colour, Goal, Line, Want};
 use crate::{
     Area, Book, Pointer,
     book::ObviousLines,
-    layout::{Button, Layout, PENCIL_SIZE},
+    eras::ERAS,
+    layout::{Button, Layout, PENCIL_SIZE, TREE_FOOTER},
 };
 
 pub const DESK: Color = Color::srgb(0.23, 0.18, 0.15);
@@ -66,15 +67,19 @@ pub fn redraw(
         layout,
     };
     artist.shape(PAPER, Vec2::ZERO, artist.layout.page, 0.0, 0.0);
-    artist.tracing_paper();
-    artist.grid();
-    artist.marks();
-    artist.tile_numbers();
-    artist.clues();
-    artist.minimap();
-    artist.guide();
-    artist.words();
-    artist.drag_count();
+    if book.tree_open() {
+        artist.tree();
+    } else {
+        artist.tracing_paper();
+        artist.grid();
+        artist.marks();
+        artist.tile_numbers();
+        artist.clues();
+        artist.minimap();
+        artist.guide();
+        artist.words();
+        artist.drag_count();
+    }
     if book.settings_open {
         artist.settings_panel();
     }
@@ -192,6 +197,18 @@ impl Artist<'_, '_, '_> {
             let shift = Vec2::new(wobble(x, y, layer + 2), wobble(x, y, layer + 4)) * cell / 48.0;
             let turn = wobble(x, y, layer) * 0.035;
             self.shape(shade, centre + shift, Vec2::splat(cell * share), MARK, turn);
+        }
+        if self.book.board().is_find(x, y) && !self.book.is_solved() {
+            // Finds are solid and framed, so they do not look like the player's own marks.
+            self.shape(
+                self.shade(colour),
+                centre,
+                Vec2::splat(cell * 0.92),
+                MARK + 0.3,
+                0.0,
+            );
+            let inside = Rect::from_center_size(centre, Vec2::splat(cell * 0.72));
+            self.frame(PAPER, inside, (cell * 0.05).max(1.5), MARK + 0.4);
         }
         self.symbol(colour, centre, cell * 0.14, MARK + 0.5);
     }
@@ -431,7 +448,7 @@ impl Artist<'_, '_, '_> {
         let title = if solved {
             &puzzle.name
         } else {
-            "Ice Age caves"
+            book.era().name
         };
         let at = self.layout.title;
         self.text(title, 30.0, INK, at);
@@ -443,8 +460,16 @@ impl Artist<'_, '_, '_> {
         };
         self.text(&count, 15.0, ink, at - Vec2::new(0.0, 32.0));
 
+        let mut note = puzzle.note.clone();
+        let new_eras = book.new_eras();
+        if !new_eras.is_empty() {
+            note += &format!(
+                "\nNew on the tree: {}. Press E to see it.",
+                new_eras.join(", ")
+            );
+        }
         let words = match book.step() {
-            _ if solved => puzzle.note.as_str(),
+            _ if solved => note.as_str(),
             Some(step) => step.text.as_str(),
             None if book.board().is_tracing() => {
                 "You are drawing on tracing paper. Keep your idea, or discard it to go back."
@@ -452,17 +477,7 @@ impl Artist<'_, '_, '_> {
             None => "",
         };
         let ink = if book.step().is_some() { GUIDE } else { INK };
-        let area = self.layout.words;
-        self.commands.spawn((
-            Drawing,
-            Text2d::new(words),
-            TextFont::from_font_size(16.0),
-            TextColor(ink),
-            TextLayout::justify(Justify::Center),
-            TextBounds::new_horizontal(area.width()),
-            Anchor::TOP_CENTER,
-            Transform::from_xyz(area.center().x, area.max.y, TEXT),
-        ));
+        self.paragraph(words, ink, self.layout.words);
 
         let asking = book.asks_to_restart();
         let ink = if asking { RED_PENCIL } else { FAINT_INK };
@@ -477,6 +492,116 @@ impl Artist<'_, '_, '_> {
             (false, false) => "Left/F fill  Right/X cross  hold to drag  Z undo  Y redo",
         };
         self.text(controls, 14.0, ink, self.layout.controls);
+    }
+
+    fn paragraph(&mut self, words: &str, ink: Color, area: Rect) {
+        self.commands.spawn((
+            Drawing,
+            Text2d::new(words),
+            TextFont::from_font_size(16.0),
+            TextColor(ink),
+            TextLayout::justify(Justify::Center),
+            TextBounds::new_horizontal(area.width()),
+            Anchor::TOP_CENTER,
+            Transform::from_xyz(area.center().x, area.max.y, TEXT),
+        ));
+    }
+
+    /// The history tree, where the player chooses an era.
+    fn tree(&mut self) {
+        let (book, page) = (self.book, self.layout.page);
+        let top = page.y / 2.0 - 38.0;
+        self.text("Glyphs of Time", 32.0, INK, Vec2::new(0.0, top));
+        let (line, ink) = if book.save_failed {
+            ("Your progress is not saved!", RED_PENCIL)
+        } else {
+            ("Choose an era", FAINT_INK)
+        };
+        self.text(line, 15.0, ink, Vec2::new(0.0, top - 32.0));
+
+        for (era, content) in ERAS.iter().enumerate() {
+            let card = self.layout.era_cards[era];
+            for parent in content.parents() {
+                let from = self.layout.era_cards[parent];
+                self.link(from, card, book.is_unlocked(era));
+            }
+            self.era_card(era, card);
+        }
+        let words = Rect::new(
+            -page.x / 2.0 + 30.0,
+            -page.y / 2.0 + 60.0,
+            page.x / 2.0 - 30.0,
+            -page.y / 2.0 + TREE_FOOTER + 4.0,
+        );
+        self.paragraph(&book.about_era(book.chosen_era()), INK, words);
+    }
+
+    /// A line between two eras, dashed until the later one is open.
+    fn link(&mut self, from: Rect, to: Rect, open: bool) {
+        let wide = to.center().x - from.center().x > from.width();
+        let (start, end) = if wide {
+            (
+                Vec2::new(from.max.x, from.center().y),
+                Vec2::new(to.min.x, to.center().y),
+            )
+        } else {
+            (
+                Vec2::new(from.center().x, from.min.y),
+                Vec2::new(to.center().x, to.max.y),
+            )
+        };
+        let way = end - start;
+        let turn = way.to_angle();
+        if open {
+            let size = Vec2::new(way.length(), 3.0);
+            self.shape(INK, (start + end) / 2.0, size, ON_PAPER, turn);
+            return;
+        }
+        let dashes = (way.length() / 12.0).round().max(1.0);
+        for i in 0..dashes as usize {
+            let at = start + way * ((i as f32 + 0.5) / dashes);
+            self.shape(FAINT_INK, at, Vec2::new(6.0, 2.0), ON_PAPER, turn);
+        }
+    }
+
+    fn era_card(&mut self, era: usize, card: Rect) {
+        let (content, open) = (&ERAS[era], self.book.is_unlocked(era));
+        let playable = open && !content.pages.is_empty();
+        let ink = if playable { INK } else { FAINT_INK };
+        self.shape(PAPER, card.center(), card.size(), MARK, 0.0);
+        if playable {
+            self.shape(HIGHLIGHT, card.center(), card.size(), MARK + 0.1, 0.0);
+        }
+        if era == self.book.chosen_era() {
+            self.frame(GUIDE, card, 4.0, LINE);
+        } else {
+            self.frame(ink, card, if playable { 2.0 } else { 1.0 }, LINE);
+        }
+        let (middle, top) = (card.center().x, card.max.y);
+        self.text(content.age, 12.0, FAINT_INK, Vec2::new(middle, top - 16.0));
+        self.text(content.name, 18.0, ink, Vec2::new(middle, top - 37.0));
+
+        // One tile for each page, filled when it is solved.
+        let solved = self.book.solved_pages(era);
+        let step = ((card.width() - 20.0) / solved.len().max(1) as f32).min(18.0);
+        for (i, &done) in solved.iter().enumerate() {
+            let offset = (i as f32 - (solved.len() - 1) as f32 / 2.0) * step;
+            let tile = Rect::from_center_size(
+                Vec2::new(middle + offset, top - 61.0),
+                Vec2::splat(step * 0.72),
+            );
+            self.frame(ink, tile, 1.0, LINE);
+            if done {
+                self.shape(ink, tile.center(), tile.size(), LINE, 0.0);
+            }
+        }
+        let count = solved.iter().filter(|done| **done).count();
+        let state = match (content.pages.is_empty(), open) {
+            (true, _) => "Coming later".into(),
+            (false, false) => "Locked".into(),
+            (false, true) => format!("{count} of {} solved", solved.len()),
+        };
+        self.text(&state, 13.0, ink, Vec2::new(middle, top - 84.0));
     }
 
     fn settings_panel(&mut self) {
@@ -502,14 +627,17 @@ impl Artist<'_, '_, '_> {
                     self.pencil(colour, rect);
                     continue;
                 }
-                Button::PreviousPage => "< Back (B)".into(),
-                Button::NextPage => "Next (N) >".into(),
+                Button::PreviousPage => "Back (B)".into(),
+                Button::NextPage => "Next (N)".into(),
                 Button::ZoomIn => "+".into(),
                 Button::ZoomOut => "-".into(),
                 Button::FillObvious => "Fill obvious (O)".into(),
                 Button::StartTracing => "Trace (T)".into(),
                 Button::KeepTracing => "Keep (Enter)".into(),
                 Button::DiscardTracing => "Discard (Esc)".into(),
+                Button::Era(_) => continue,
+                Button::Eras if self.book.tree_open() => "Back to page (E)".into(),
+                Button::Eras => "Eras (E)".into(),
                 Button::Settings if self.book.settings_open => "Done (S)".into(),
                 Button::Settings => "Settings (S)".into(),
                 Button::AutoCross => {
@@ -616,7 +744,7 @@ pub fn move_highlight(
     let middle = layout.grid + layout.size() * Vec2::new(0.5, -0.5);
     let cell = pointer
         .0
-        .filter(|&cell| layout.shows(cell) && !book.is_solved());
+        .filter(|&cell| layout.shows(cell) && !book.is_solved() && !book.tree_open());
     for (highlight, mut transform, mut visibility) in &mut highlights {
         let Some((x, y)) = cell else {
             *visibility = Visibility::Hidden;

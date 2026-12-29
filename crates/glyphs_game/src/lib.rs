@@ -5,6 +5,7 @@ use bevy::{
 };
 
 pub mod book;
+pub mod eras;
 mod input;
 pub mod layout;
 mod page;
@@ -23,10 +24,14 @@ pub struct Area(pub Vec2);
 
 pub fn app() -> App {
     let size = Vec2::new(1200.0, 800.0);
+    #[cfg(debug_assertions)]
+    let title = format!("Glyphs of Time (dev: {})", book::cheats::HELP);
+    #[cfg(not(debug_assertions))]
+    let title = "Glyphs of Time".to_string();
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
         primary_window: Some(Window {
-            title: "Glyphs of Time".into(),
+            title,
             resolution: (size.x as u32, size.y as u32).into(),
             resize_constraints: WindowResizeConstraints {
                 min_width: 640.0,
@@ -40,7 +45,7 @@ pub fn app() -> App {
     // Nothing moves on its own, so only redraw when the player does something.
     .insert_resource(WinitSettings::desktop_app())
     .insert_resource(ClearColor(page::DESK))
-    .insert_resource(Book::ice_age_caves())
+    .insert_resource(Book::history())
     .insert_resource(Area(layout::area_for_window(size)))
     .init_resource::<Pointer>()
     .init_resource::<input::Hand>()
@@ -58,6 +63,13 @@ pub fn app() -> App {
             page::move_highlight,
         )
             .chain(),
+    );
+    #[cfg(debug_assertions)]
+    app.add_systems(
+        Update,
+        book::cheats::cheat
+            .after(input::scroll)
+            .before(input::keyboard),
     );
     app
 }

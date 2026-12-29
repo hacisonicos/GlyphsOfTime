@@ -13,7 +13,7 @@ use glyphs_core::{Goal, Mark, Step};
 
 use crate::{
     Area, Book, Pointer,
-    layout::{Button, Layout, zoom_to},
+    layout::{Button, Layout, era_towards, zoom_to},
 };
 
 /// By place, because some keyboards need Shift to type digits.
@@ -56,6 +56,12 @@ fn press_button(book: &mut Book, area: Vec2, button: Button) {
         Button::Settings => book.settings_open = !book.settings_open,
         Button::AutoCross => book.toggle_auto_cross(),
         Button::ObviousLines => book.change_obvious_lines(),
+        Button::Eras if book.tree_open() => book.leave_tree(),
+        Button::Eras => book.show_tree(),
+        Button::Era(era) => {
+            book.choose_era(era);
+            book.enter_era(era);
+        }
     }
 }
 
@@ -124,11 +130,21 @@ pub fn mouse(
             pointer.set_if_neq(Pointer(None));
             return;
         }
-        if !book.settings_open && layout.minimap_cell(point).is_some() {
+        let on_page = !book.settings_open && !book.tree_open();
+        if on_page && layout.minimap_cell(point).is_some() {
             *hand = Hand::Minimap;
         }
     }
     if book.settings_open {
+        return;
+    }
+    if book.tree_open() {
+        // Pointing at an era is enough to read about it.
+        if let Some(Button::Era(era)) = point.and_then(|point| layout.button_at(point))
+            && era != book.chosen_era()
+        {
+            book.choose_era(era);
+        }
         return;
     }
     if *hand == Hand::Minimap {
@@ -201,7 +217,8 @@ pub fn scroll(
             MouseScrollUnit::Pixel => slide += Vec2::new(event.x, event.y),
         }
     }
-    if (zoom == 1.0 && slide == Vec2::ZERO) || book.settings_open || book.board().is_drawing() {
+    let busy = book.settings_open || book.tree_open() || book.board().is_drawing();
+    if (zoom == 1.0 && slide == Vec2::ZERO) || busy {
         return;
     }
 
@@ -255,6 +272,7 @@ fn printed(event: &KeyboardInput) -> Option<char> {
     }
     Some(match event.key_code {
         KeyCode::KeyB => 'b',
+        KeyCode::KeyE => 'e',
         KeyCode::KeyF => 'f',
         KeyCode::KeyN => 'n',
         KeyCode::KeyO => 'o',
@@ -308,6 +326,26 @@ pub fn keyboard(
         return;
     }
 
+    if book.tree_open() {
+        if arrows != (0, 0) {
+            let layout = Layout::new(&book, area.0);
+            let direction = Vec2::new(arrows.0 as f32, -arrows.1 as f32);
+            let era = era_towards(&layout, book.chosen_era(), direction);
+            book.choose_era(era);
+        }
+        let button = if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) {
+            Button::Era(book.chosen_era())
+        } else if pressed('e') || keys.just_pressed(KeyCode::Escape) {
+            Button::Eras
+        } else if pressed('s') {
+            Button::Settings
+        } else {
+            return;
+        };
+        press_button(&mut book, area.0, button);
+        return;
+    }
+
     if arrows != (0, 0) {
         let to = match pointer.0 {
             // The first arrow press only shows where the cursor is.
@@ -333,6 +371,8 @@ pub fn keyboard(
             Some(Button::NextPage)
         } else if pressed('b') {
             Some(Button::PreviousPage)
+        } else if pressed('e') {
+            Some(Button::Eras)
         } else if pressed('s') {
             Some(Button::Settings)
         } else if pressed('+') || pressed('=') || keys.just_pressed(KeyCode::NumpadAdd) {
@@ -354,7 +394,10 @@ pub fn keyboard(
         };
         if let Some(button) = button {
             press_button(&mut book, area.0, button);
-            if matches!(button, Button::NextPage | Button::PreviousPage) {
+            if matches!(
+                button,
+                Button::NextPage | Button::PreviousPage | Button::Eras
+            ) {
                 pointer.0 = None;
             }
             return;
@@ -657,6 +700,25 @@ mod tests {
     }
 
     #[test]
+    fn the_tree_works_with_the_keyboard() {
+        use KeyCode::*;
+        let mut app = with_book(Book::history());
+        // Keys for the page do nothing here, and locked eras do not open.
+        press(&mut app, &[KeyF, KeyN, KeyE, ArrowRight, Enter]);
+        assert!(book(&app).tree_open());
+        assert_eq!(book(&app).chosen_era(), 1);
+        press(&mut app, &[ArrowLeft, Enter]);
+        assert!(!book(&app).tree_open());
+        press(&mut app, &[KeyN, KeyE]);
+        assert!(book(&app).tree_open());
+        press(&mut app, &[KeyE]);
+        assert_eq!(
+            (book(&app).tree_open(), book(&app).page_number()),
+            (false, 2)
+        );
+    }
+
+    #[test]
     fn settings_catch_the_keys_while_open() {
         use KeyCode::*;
         let mut app = app(&["name: T\n\n##\n#.\n", "name: U\n\n#.\n"]);
@@ -805,5 +867,34 @@ mod tests {
         // French keyboards type an accented letter here.
         press_as(&mut app, KeyCode::Digit2, "\u{e9}");
         assert_eq!(book(&app).pencil(), 1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn typing_a_plus_with_shift_zooms_without_cheating() {
+        use KeyCode::*;
+        let mut app = last_page();
+        app.add_systems(
+            Update,
+            crate::book::cheats::cheat.after(scroll).before(keyboard),
+        );
+        let hold = |app: &mut App, key| {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(key);
+        };
+        press(&mut app, &[ArrowDown, KeyF]);
+        let before = layout(&app).zoom;
+        // Turkish keyboards type + here.
+        hold(&mut app, ShiftLeft);
+        press_as(&mut app, Digit4, "+");
+        assert_eq!(book(&app).board().cell(0, 0), Cell::Filled(0));
+        assert!(layout(&app).zoom > before);
+
+        // With Control it is only the cheat, which also resets the view.
+        hold(&mut app, ControlLeft);
+        press_as(&mut app, Digit4, "+");
+        assert_eq!(book(&app).board().cell(0, 0), Cell::Empty);
+        assert_eq!(layout(&app).zoom, before);
     }
 }

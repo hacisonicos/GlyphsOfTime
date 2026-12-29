@@ -3,7 +3,10 @@
 use bevy::prelude::*;
 use glyphs_core::Colour;
 
-use crate::Book;
+use crate::{
+    Book,
+    eras::{ERAS, depths},
+};
 
 const DESK_MARGIN: f32 = 16.0;
 const PAD: f32 = 20.0;
@@ -11,7 +14,12 @@ const LARGEST_CELL: f32 = 64.0;
 /// Smaller cells are hard to read and hit, so big puzzles open zoomed in to this size.
 const COMFORTABLE_CELL: f32 = 30.0;
 const PANEL: f32 = 290.0;
+/// Space for the title above the tree, and for the words and buttons below it.
+const TREE_HEADER: f32 = 84.0;
+pub const TREE_FOOTER: f32 = 124.0;
 const MINIMAP: f32 = 110.0;
+/// Width of the buttons that turn pages.
+const TURN: f32 = 96.0;
 pub const PENCIL_SIZE: f32 = 40.0;
 
 /// Something on the page that can be clicked.
@@ -29,6 +37,10 @@ pub enum Button {
     Settings,
     AutoCross,
     ObviousLines,
+    /// Goes to the history tree, or from the tree back to the page.
+    Eras,
+    /// An era on the tree.
+    Era(usize),
 }
 
 /// The size of the drawing area. Text keeps a readable size in small windows and grows in
@@ -61,6 +73,8 @@ pub struct Layout {
     pub controls: Vec2,
     pub controls_stacked: bool,
     pub settings_panel: Rect,
+    /// The cards of the tree, in the order of `ERAS`. Empty while a page is shown.
+    pub era_cards: Vec<Rect>,
     pub buttons: Vec<(Button, Rect)>,
 }
 
@@ -156,12 +170,12 @@ impl Layout {
         let mut add = |button, rect| buttons.push((button, rect));
         let turn_pages = |add: &mut dyn FnMut(Button, Rect), left: f32, right: f32| {
             if book.page_number() > 1 {
-                add(Button::PreviousPage, rect(left, bottom + 36.0, 112.0, 36.0));
+                add(Button::PreviousPage, rect(left, bottom + 36.0, TURN, 36.0));
             }
             if book.page_number() < book.page_count() {
                 add(
                     Button::NextPage,
-                    rect(right - 112.0, bottom + 36.0, 112.0, 36.0),
+                    rect(right - TURN, bottom + 36.0, TURN, 36.0),
                 );
             }
         };
@@ -193,6 +207,10 @@ impl Layout {
                 );
             }
             turn_pages(&mut add, panel, right);
+            add(
+                Button::Eras,
+                rect(panel + PANEL / 2.0 - 43.0, bottom + 36.0, 86.0, 36.0),
+            );
         } else {
             let tools = if pencils > 0 || !helpers.is_empty() || big {
                 68.0
@@ -215,6 +233,10 @@ impl Layout {
             controls = Vec2::new(0.0, bottom + 48.0);
             add(Button::Settings, rect(-65.0, bottom + 36.0, 130.0, 36.0));
             turn_pages(&mut add, left, right);
+            add(
+                Button::Eras,
+                rect(-65.0 - 8.0 - 86.0, bottom + 36.0, 86.0, 36.0),
+            );
         }
 
         let slots = |clues: &[Vec<_>]| clues.iter().map(Vec::len).max().unwrap_or(0).max(1) as f32;
@@ -254,6 +276,15 @@ impl Layout {
         });
 
         let settings_panel = Rect::from_center_size(Vec2::ZERO, Vec2::new(540.0, 270.0));
+        let mut era_cards = Vec::new();
+        if book.tree_open() {
+            buttons = tree(book, page);
+            let cards = buttons.iter();
+            era_cards = cards
+                .filter(|(button, _)| matches!(button, Button::Era(_)))
+                .map(|(_, card)| *card)
+                .collect();
+        }
         if book.settings_open {
             // Only the settings can be clicked while they are open.
             let row = |i: f32| rect(-240.0, 65.0 - i * 60.0, 480.0, 46.0);
@@ -282,6 +313,7 @@ impl Layout {
             controls,
             controls_stacked: beside,
             settings_panel,
+            era_cards,
             buttons,
         };
         (whole, layout)
@@ -411,6 +443,82 @@ impl Layout {
     }
 }
 
+/// Lays out the history tree: time runs to the right, or down in a tall window.
+fn tree(book: &Book, page: Vec2) -> Vec<(Button, Rect)> {
+    let bottom = -page.y / 2.0 + PAD;
+    let room = Rect::new(
+        -page.x / 2.0 + PAD,
+        bottom + TREE_FOOTER,
+        page.x / 2.0 - PAD,
+        page.y / 2.0 - PAD - TREE_HEADER,
+    );
+    let depths = depths();
+    let columns = depths.iter().max().map_or(1, |depth| depth + 1);
+    let wide = page.x >= page.y;
+    // How large a card can be when this many share a length, with room for the lines between.
+    let share =
+        |length: f32, count: usize, gap: f32| (length - gap * (count - 1) as f32) / count as f32;
+    let most = (0..columns)
+        .map(|depth| depths.iter().filter(|d| **d == depth).count())
+        .max()
+        .unwrap_or(1);
+    let (along, across) = if wide {
+        (columns, most)
+    } else {
+        (most, columns)
+    };
+    let card = Vec2::new(
+        share(room.width(), along, 36.0).min(230.0),
+        share(room.height(), across, 34.0).min(116.0),
+    );
+
+    let mut buttons: Vec<(Button, Rect)> = (0..ERAS.len())
+        .map(|era| {
+            let siblings: Vec<usize> = (0..ERAS.len())
+                .filter(|&other| depths[other] == depths[era])
+                .collect();
+            let place = siblings.iter().position(|&other| other == era).unwrap_or(0);
+            let part = |i: usize, count: usize| (i as f32 + 0.5) / count as f32;
+            let time = part(depths[era], columns);
+            let branch = part(place, siblings.len());
+            let at = if wide {
+                Vec2::new(time, branch)
+            } else {
+                Vec2::new(branch, time)
+            };
+            let centre = Vec2::new(
+                room.min.x + room.width() * at.x,
+                room.max.y - room.height() * at.y,
+            );
+            (Button::Era(era), Rect::from_center_size(centre, card))
+        })
+        .collect();
+    let settings = rect(page.x / 2.0 - PAD - 130.0, bottom + 36.0, 130.0, 36.0);
+    buttons.push((Button::Settings, settings));
+    if book.can_go_back() {
+        let back = rect(-page.x / 2.0 + PAD, bottom + 36.0, 170.0, 36.0);
+        buttons.push((Button::Eras, back));
+    }
+    buttons
+}
+
+/// The era to choose when an arrow key is pressed: the nearest one in that direction.
+pub fn era_towards(layout: &Layout, from: usize, direction: Vec2) -> usize {
+    let place = |era| layout.button(Button::Era(era)).map(|rect| rect.center());
+    let Some(start) = place(from) else {
+        return from;
+    };
+    (0..ERAS.len())
+        .filter_map(|era| Some((era, place(era)? - start)))
+        .filter(|(_, way)| way.dot(direction) > 1.0)
+        // Straight ahead is better than off to the side.
+        .min_by(|(_, a), (_, b)| {
+            let cost = |way: &Vec2| way.dot(direction) + 2.0 * way.perp_dot(direction).abs();
+            cost(a).total_cmp(&cost(b))
+        })
+        .map_or(from, |(era, _)| era)
+}
+
 /// Zooms while keeping `focus` in the same place on the page.
 pub fn zoom_to(book: &mut Book, area: Vec2, zoom: f32, focus: Option<(usize, usize)>) {
     let before = Layout::new(book, area);
@@ -462,10 +570,12 @@ mod tests {
     #[test]
     fn everything_fits_and_nothing_overlaps_at_any_size() {
         for window in WINDOWS {
-            for (page, tracing) in (1..=8).flat_map(|page| [(page, false), (page, true)]) {
-                let mut book = Book::ice_age_caves();
+            let all =
+                (0..Book::history().total_pages()).flat_map(|page| [(page, false), (page, true)]);
+            for (page, tracing) in all {
+                let mut book = Book::history();
+                book.open_page(page);
                 let area = area_for_window(window);
-                (1..page).for_each(|_| book.next_page());
                 if tracing {
                     book.board_mut().start_tracing();
                 }
@@ -503,6 +613,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_tree_fits_at_any_size() {
+        for window in WINDOWS {
+            for visited in [false, true] {
+                let mut book = Book::history();
+                if visited {
+                    book.enter_era(0);
+                    book.show_tree();
+                }
+                let layout = Layout::new(&book, area_for_window(window));
+                let paper = Rect::from_center_size(Vec2::ZERO, layout.page);
+                assert_eq!(layout.buttons.len(), ERAS.len() + 1 + usize::from(visited));
+                for (i, (button, part)) in layout.buttons.iter().enumerate() {
+                    let context = format!("{button:?}, window {window}");
+                    assert!(
+                        paper.contains(part.min) && paper.contains(part.max),
+                        "{context}"
+                    );
+                    if matches!(button, Button::Era(_)) {
+                        assert!(part.width() >= 160.0 && part.height() >= 96.0, "{context}");
+                    }
+                    for (other, rect) in &layout.buttons[i + 1..] {
+                        assert!(!overlap(*part, *rect), "{context} and {other:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tree_stays_in_view_behind_the_settings() {
+        let mut book = Book::history();
+        let page = Vec2::new(1280.0, 800.0);
+        let cards = Layout::new(&book, page).era_cards;
+        assert_eq!(cards.len(), ERAS.len());
+        book.settings_open = true;
+        let layout = Layout::new(&book, page);
+        assert_eq!(layout.era_cards, cards);
+        // They can be seen but not clicked.
+        assert!(layout.button(Button::Era(0)).is_none());
+    }
+
+    #[test]
+    fn arrows_walk_along_the_tree() {
+        let layout = Layout::new(&Book::history(), Vec2::new(1200.0, 800.0));
+        let go = |from, x, y| era_towards(&layout, from, Vec2::new(x, y));
+        assert_eq!(go(0, 1.0, 0.0), 1);
+        assert_eq!(go(0, -1.0, 0.0), 0);
+        assert!([2, 3].contains(&go(1, 1.0, 0.0)));
+        assert_eq!((go(2, 0.0, -1.0), go(3, 0.0, 1.0)), (3, 2));
+        assert_eq!(go(3, -1.0, 0.0), 1);
     }
 
     #[test]

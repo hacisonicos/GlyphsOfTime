@@ -20,6 +20,9 @@ pub fn solve_by_lines(puzzle: &Puzzle) -> Option<Vec<Vec<Cell>>> {
         .iter()
         .fold(Options::NONE, |all, (option, _)| all.with(*option));
     let mut grid = vec![vec![everything; puzzle.width()]; puzzle.height()];
+    for &(x, y, colour) in &puzzle.finds {
+        grid[y][x] = Options::colour(colour);
+    }
     loop {
         let before = grid.clone();
         for (row, clue) in grid.iter_mut().zip(&puzzle.row_clues) {
@@ -93,5 +96,7 @@ mod tests {
     #[test]
     fn rejects_a_puzzle_with_two_solutions() {
         assert_eq!(solve("name: T\n\n#.\n.#\n"), None);
+        // A find settles it.
+        assert!(solve("name: T\nfind: row 1 cells 1\n\n#.\n.#\n").is_some());
     }
 }

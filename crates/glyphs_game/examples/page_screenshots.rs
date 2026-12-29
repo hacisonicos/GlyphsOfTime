@@ -14,7 +14,7 @@ use bevy::{
     window::{CursorMoved, CursorOptions},
     winit::WinitSettings,
 };
-use glyphs_core::{Cell, solve_by_lines};
+use glyphs_core::{Cell, Mark, solve_by_lines};
 use glyphs_game::{
     Area, Book,
     layout::{Button, Layout},
@@ -98,12 +98,42 @@ fn script() -> Vec<Step> {
         ]
     };
     let click = |x, y| drag(left, (x, y), (x, y));
-    let mut steps = Vec::new();
+    let mut steps = vec![
+        Picture("00-tree"),
+        Click(Button::Era(1)),
+        Check("a locked era stays closed", Book::tree_open),
+        Click(Button::Era(0)),
+    ];
 
     // Turn through a book of our own to know every answer in advance.
     let mut book = Book::ice_age_caves();
-    for page in 1..=book.page_count() {
-        match page {
+    let caves = (1..=book.page_count()).map(|page| (0, page));
+    for (era, page) in caves.chain((1..=4).map(|page| (1, page))) {
+        // The caves have pages with their own checks.
+        let special = if era == 0 { page } else { 100 + page };
+        if special == 101 {
+            steps.push(Click(Button::Eras));
+            steps.push(Picture("18-tree-unlocked"));
+            steps.push(Click(Button::Settings));
+            steps.push(Picture("19-tree-settings"));
+            steps.push(Click(Button::Settings));
+            for (name, width, height) in [
+                ("20-tree-smallest", 640.0, 560.0),
+                ("21-tree-portrait", 700.0, 1000.0),
+            ] {
+                steps.push(Resize(width, height));
+                steps.push(Picture(name));
+            }
+            steps.push(Resize(1200.0, 800.0));
+            steps.push(Click(Button::Era(1)));
+            book.show_tree();
+            book.enter_era(1);
+            steps.push(Check("the new era opens", |book| {
+                !book.tree_open() && book.era().name == "First farmers"
+            }));
+            steps.push(Picture("22-finds"));
+        }
+        match special {
             1 => {
                 steps.push(Picture("01-first-lesson"));
                 steps.extend(drag(left, (0, 2), (4, 2)));
@@ -193,7 +223,7 @@ fn script() -> Vec<Step> {
 
         let answer = solve_by_lines(book.puzzle()).expect("the puzzle is fair");
         for colour in 0..book.puzzle().colours.len() as u8 {
-            if colour > 0 || page == 5 {
+            if colour > 0 || special == 5 || book.puzzle().colours.len() > 1 {
                 steps.push(Click(Button::Pencil(colour)));
             }
             for (y, row) in answer.iter().enumerate() {
@@ -214,7 +244,7 @@ fn script() -> Vec<Step> {
                     x += length.max(1);
                 }
             }
-            match (page, colour) {
+            match (special, colour) {
                 (6, 1) => steps.push(Picture("08-three-colours")),
                 (8, 1) => {
                     steps.push(Picture("09-zoomed-in"));
@@ -232,7 +262,19 @@ fn script() -> Vec<Step> {
             }
         }
         steps.push(Check("the page is solved", Book::is_solved));
-        match page {
+        // Solve it in our own book too, so that the same eras open.
+        for (y, row) in answer.iter().enumerate() {
+            for (x, &cell) in row.iter().enumerate() {
+                if let Cell::Filled(colour) = cell {
+                    book.board_mut().begin_stroke(x, y, Mark::Fill(colour));
+                }
+            }
+        }
+        book.board_mut().end_stroke();
+        match special {
+            102 => steps.push(Picture("23-pot")),
+            103 => steps.push(Picture("24-house")),
+            104 => steps.push(Picture("25-stones")),
             7 => {
                 steps.push(Picture("13-hand"));
                 steps.push(Key(KeyCode::KeyR, "r"));
