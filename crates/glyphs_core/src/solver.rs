@@ -2,7 +2,7 @@
 
 use crate::{
     Block, Cell, Colour, Puzzle,
-    line::{Options, clue_fits},
+    line::{Options, clue_fits, mirrored_clue_fits},
 };
 
 /// Solves the puzzle one line at a time, without guessing.
@@ -23,14 +23,20 @@ pub fn solve_by_lines(puzzle: &Puzzle) -> Option<Vec<Vec<Cell>>> {
     for &(x, y, colour) in &puzzle.finds {
         grid[y][x] = Options::colour(colour);
     }
+    // In a symmetrical picture, both halves of each row belong together.
+    let row_fits = if puzzle.mirrored {
+        mirrored_clue_fits
+    } else {
+        clue_fits
+    };
     loop {
         let before = grid.clone();
         for (row, clue) in grid.iter_mut().zip(&puzzle.row_clues) {
-            narrow(row, clue, &kinds)?;
+            narrow(row, clue, &kinds, row_fits)?;
         }
         for (x, clue) in puzzle.column_clues.iter().enumerate() {
             let mut column: Vec<Options> = grid.iter().map(|row| row[x]).collect();
-            narrow(&mut column, clue, &kinds)?;
+            narrow(&mut column, clue, &kinds, clue_fits)?;
             for (row, cell) in grid.iter_mut().zip(column) {
                 row[x] = cell;
             }
@@ -52,13 +58,18 @@ pub fn solve_by_lines(puzzle: &Puzzle) -> Option<Vec<Vec<Cell>>> {
 }
 
 /// Removes every option that cannot work in this line. `None` means the line is contradictory.
-fn narrow(line: &mut [Options], clue: &[Block], kinds: &[(Options, Cell)]) -> Option<()> {
+fn narrow(
+    line: &mut [Options],
+    clue: &[Block],
+    kinds: &[(Options, Cell)],
+    fits: fn(&[Options], &[Block]) -> bool,
+) -> Option<()> {
     for i in 0..line.len() {
         let current = line[i];
         let mut left = Options::NONE;
         for &(option, _) in kinds.iter().filter(|(option, _)| current.allows(*option)) {
             line[i] = option;
-            if clue_fits(line, clue) {
+            if fits(line, clue) {
                 left = left.with(option);
             }
         }

@@ -28,7 +28,8 @@ Solved and cleared pages are saved like real play. Opening all eras is not saved
 ## Adding puzzles and eras
 
 A puzzle is a text file: header lines, a blank line, then the picture. A line such as
-`find: row 3 cells 2,5` gives the player those cells from the start.
+`find: row 3 cells 2,5` gives the player those cells from the start. The line
+`symmetry: left-right` tells the player, and the checker, that the two halves of the picture match.
 
 The tree is the list of eras in `crates/glyphs_game/src/eras.rs`. Each era names the eras that lead
 to it and its pages. Solving about 60% of an era opens the ones after it, and they stay open if

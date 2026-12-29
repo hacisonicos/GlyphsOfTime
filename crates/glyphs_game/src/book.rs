@@ -656,11 +656,7 @@ mod tests {
         (0..9).for_each(|_| book.next_page());
         assert_eq!(book.page_number(), 4);
         book.enter_era(2);
-        assert_eq!(
-            book.era().name,
-            "First farmers",
-            "that era has no pages yet"
-        );
+        assert_eq!(book.era().name, "First farmers", "that era is locked");
         // The first page of the caves was skipped above.
         book.enter_era(0);
         assert_eq!((book.era().name, book.page_number()), ("Ice Age caves", 1));
@@ -685,6 +681,20 @@ mod tests {
         assert!(!again.tree_open());
         assert_eq!(again.page_number(), 2);
         assert!(again.solved_pages(0)[1]);
+    }
+
+    #[test]
+    fn symmetry_is_needed_on_every_page_that_has_it() {
+        let book = Book::history();
+        let mut count = 0;
+        for page in book.pages.iter() {
+            let mut puzzle = page.board.puzzle().clone();
+            if std::mem::take(&mut puzzle.mirrored) {
+                count += 1;
+                assert!(solve_by_lines(&puzzle).is_none(), "{}", puzzle.name);
+            }
+        }
+        assert_eq!(count, 5);
     }
 
     #[test]

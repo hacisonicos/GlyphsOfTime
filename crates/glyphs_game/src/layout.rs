@@ -348,6 +348,27 @@ impl Layout {
         self.grid + place * Vec2::new(self.cell, -self.cell)
     }
 
+    /// The dashes of the line down the middle of the puzzle, if that is in view. They lie between
+    /// the rows, because the middle of a tile may have a cross or the symbol of its colour, and
+    /// make way for the counting numbers.
+    pub fn fold(&self) -> Vec<Rect> {
+        let across = self.width as f32 / 2.0 - self.first.0 as f32;
+        if across < 0.0 || across > self.shown.0 as f32 {
+            return Vec::new();
+        }
+        let size = self.size();
+        let half = Vec2::new(1.5, self.cell * 0.2);
+        let view = rect(self.grid.x - half.x, self.grid.y, size.x + 3.0, size.y);
+        let numbers = self.tile_number_boxes();
+        (0..=self.shown.1)
+            .map(|row| {
+                let at = self.grid + Vec2::new(across, -(row as f32)) * self.cell;
+                Rect::from_center_half_size(at, half).intersect(view)
+            })
+            .filter(|dash| numbers.iter().all(|n| dash.intersect(*n).is_empty()))
+            .collect()
+    }
+
     /// Counting numbers in steps of five, as in printed puzzle books: the number, its tile and
     /// where to write it. They sit on the outer tiles that are shown, so they stay in view when
     /// zoomed in. Columns use the top-right corner of a tile and rows the bottom-left one.
@@ -371,6 +392,18 @@ impl Layout {
             }
         }
         numbers
+    }
+
+    /// The space each counting number takes up.
+    fn tile_number_boxes(&self) -> Vec<Rect> {
+        let size = self.tile_number_size();
+        self.tile_numbers()
+            .into_iter()
+            .map(|(number, _, at)| {
+                let digits = number.to_string().len() as f32;
+                Rect::from_center_size(at, Vec2::new(digits * 0.6, 0.8) * size)
+            })
+            .collect()
     }
 
     pub fn tile_number_size(&self) -> f32 {
@@ -707,6 +740,48 @@ mod tests {
                 assert_eq!(layout.cell_at(at), Some(tile));
             }
         }
+    }
+
+    #[test]
+    fn the_fold_leaves_the_middle_of_every_tile_free() {
+        for window in WINDOWS {
+            for page in 0..Book::history().total_pages() {
+                let mut book = Book::history();
+                book.open_page(page);
+                let area = area_for_window(window);
+                for zoom in [1.0, 2.0] {
+                    zoom_to(&mut book, area, zoom, None);
+                    let layout = Layout::new(&book, area);
+                    let view = Rect::from_corners(
+                        layout.grid,
+                        layout.grid + layout.size() * Vec2::new(1.0, -1.0),
+                    );
+                    let dashes = layout.fold();
+                    assert!(2 * dashes.len() > layout.shown.1, "too few dashes");
+                    for number in layout.tile_number_boxes() {
+                        assert!(dashes.iter().all(|dash| !overlap(*dash, number)));
+                    }
+                    for (x, y) in layout
+                        .columns()
+                        .flat_map(|x| layout.rows().map(move |y| (x, y)))
+                    {
+                        let middle = Vec2::splat(layout.cell * 0.5);
+                        let mark = Rect::from_center_size(layout.centre(x, y), middle);
+                        for dash in &dashes {
+                            assert!(!overlap(*dash, mark), "page {page}, window {window}");
+                            assert!(view.inflate(1.6).contains(dash.center()));
+                        }
+                    }
+                }
+            }
+        }
+        // Away from the middle there is nothing to draw.
+        let mut book = Book::history();
+        book.open_page(7);
+        let area = area_for_window(Vec2::new(640.0, 560.0));
+        zoom_to(&mut book, area, 99.0, Some((0, 0)));
+        book.look_from((0, 0));
+        assert!(Layout::new(&book, area).fold().is_empty());
     }
 
     #[test]

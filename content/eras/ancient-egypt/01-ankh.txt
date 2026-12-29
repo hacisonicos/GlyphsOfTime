@@ -1,0 +1,18 @@
+name: Ankh
+note: This sign was used to write the word for life.
+symmetry: left-right
+step: fill row 1 cells 4-6 | This glyph is symmetrical: the dashed fold splits it into two matching halves. Row 1 has one block, so it must sit exactly on the fold.
+step: fill row 2 cells 3-4,6-7 | Row 2 has two blocks, so one goes on each side and column 5 stays empty. Row 1 tells you where: columns 4 and 6 start with a 2.
+step: finish | An odd number of blocks puts the middle one on the fold. An even number puts half on each side.
+
+...###...
+..##.##..
+..#...#..
+..##.##..
+...###...
+#########
+#########
+...###...
+.#..#..#.
+...###...
+..#####..

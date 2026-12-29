@@ -1,0 +1,28 @@
+name: Royal headcloth
+note: Egyptian kings are often shown in this striped headcloth, called a nemes.
+symmetry: left-right
+colour: g gold b8860b
+colour: b blue 2f5f9f
+colour: f face a9583a
+colour: k kohl 2b2622
+
+...g...ggggg...g...
+.....ggggggggg.....
+....ggggggggggg....
+...bbbbbbbbbbbbb...
+...bbbbbbbbbbbbb...
+..gggfffffffffggg..
+..gggfkkfffkkfggg..
+..gggfkkfffkkfggg..
+.bbbbfffffffffbbbb.
+.bbbbfffffffffbbbb.
+.ggggffkkkkkffgggg.
+.gggg.fffffff.gggg.
+.gggg..fffff..gggg.
+bbbbb...kkk...bbbbb
+bbbbb...kkk...bbbbb
+ggggg...kkk...ggggg
+ggggg...kkk...ggggg
+ggggg..bbbbb..ggggg
+bbbb.bbbbbbbbb.bbbb
+bbbb.bbbbbbbbb.bbbb

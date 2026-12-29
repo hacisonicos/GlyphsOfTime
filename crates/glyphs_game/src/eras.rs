@@ -87,9 +87,42 @@ pub const ERAS: &[Era] = &[
         id: "ancient-egypt",
         name: "Ancient Egypt",
         age: "Ancient",
-        about: "Hieroglyphs on papyrus.",
+        about: "Hieroglyphs on papyrus. Some are symmetrical, and a fold shows you where.",
         after: &["first-farmers"],
-        pages: &[],
+        pages: &[
+            (
+                "ancient-egypt/ankh",
+                include_str!("../../../content/eras/ancient-egypt/01-ankh.txt"),
+            ),
+            (
+                "ancient-egypt/viper",
+                include_str!("../../../content/eras/ancient-egypt/02-viper.txt"),
+            ),
+            (
+                "ancient-egypt/djed",
+                include_str!("../../../content/eras/ancient-egypt/03-djed.txt"),
+            ),
+            (
+                "ancient-egypt/lotus",
+                include_str!("../../../content/eras/ancient-egypt/04-lotus.txt"),
+            ),
+            (
+                "ancient-egypt/eye",
+                include_str!("../../../content/eras/ancient-egypt/05-eye.txt"),
+            ),
+            (
+                "ancient-egypt/scarab",
+                include_str!("../../../content/eras/ancient-egypt/06-scarab.txt"),
+            ),
+            (
+                "ancient-egypt/ibis",
+                include_str!("../../../content/eras/ancient-egypt/07-ibis.txt"),
+            ),
+            (
+                "ancient-egypt/mask",
+                include_str!("../../../content/eras/ancient-egypt/08-mask.txt"),
+            ),
+        ],
     },
     Era {
         id: "shang-china",
